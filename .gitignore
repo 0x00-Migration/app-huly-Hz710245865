@@ -1,2 +1,14 @@
 node_modules/
 .acde/
+.dev-data/
+testdeps/
+vendor/
+vendor-src/rustup/
+vendor-src/rustup-cargo/
+vendor-src/hulykvs/target/
+*.log
+.cache/
+vendor-src/
+notes/*.out
+notes/*.pid
+notes/standalone.out

@@ -1,0 +1,6 @@
+- Huly platform: v0.7.426 (`ccefccd8d0361d3c8612d508071b777aa833826d`)
+- Official service images: hardcoreeng/{account,transactor,collaborator,workspace,front,fulltext,stats,rekoni-service}:v0.7.426
+- hulykvs: 0.3.2 (source tag v0.3.2, compiled Linux x86_64)
+- PostgreSQL: 16.16.0 (theseus-rs linux gnu binaries)
+- MinIO: RELEASE.2025-09-07T16-13-09Z
+- Site-installed (not packaged): Redpanda v24.3.6 (recommended), Elasticsearch 7.14.2 (recommended)
