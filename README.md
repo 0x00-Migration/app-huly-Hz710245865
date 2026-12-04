@@ -26,6 +26,7 @@
 - 数据（Postgres 数据目录、MinIO 对象、密钥和配置、服务日志）都写在应用数据目录（`ACDE_APP_DATA`），不写安装目录。
 - PostgreSQL 只使用 `ACDE_APP_SOCKETS` 下的 AF_UNIX 套接字，不听 TCP。MinIO、hulykvs 和各 Node 服务只支持 TCP，因此绑在 `127.0.0.1` 上，端口在启动时取空闲的。Node 服务通过 `src/listen-localhost.cjs` 预加载把 `listen()` 限制在本地环回。
 - Redpanda 和 Elasticsearch 不打包。地址写在数据目录的 `config.json` 里，默认 `127.0.0.1:9092` 和 `http://127.0.0.1:9200`。连不上时应用不会崩溃，而是打开设置页，说明要先装好、启动哪个服务；保存地址后会重新检查，并在条件满足时再启动 fulltext。
+- 登录页壁纸 `img.back-image` 是 `position:fixed`。在 Dopame 上它会盖住登录/注册表单并挡住点击。适配层在 front 的 HTML 里注入一小段 CSS，把壁纸放在表单后面，并关掉壁纸的 pointer-events。
 - 随包的 Huly 服务使用与 `v0.7.426` 相同的官方 Linux 镜像中的 `bundle.js`（以及 front 的 `dist/`、transactor/fulltext 的 `model.json`、workspace 的 init 模板和必要的 native 模块），由 `scripts/prepare-vendor.sh` 取出。这样不必在本机完整构建 Rush 单仓，同时版本与 `upstream/` 对齐。
 
 应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`，两个窗口共用同一个后端和登录状态，以便协同编辑和频道聊天。

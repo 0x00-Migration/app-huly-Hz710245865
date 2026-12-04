@@ -12,3 +12,5 @@ vendor-src/
 notes/*.out
 notes/*.pid
 notes/standalone.out
+notes/*.log
+notes/shots/

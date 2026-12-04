@@ -119,23 +119,37 @@ function wantsSetup(url: URL): boolean {
   return !(runtime.status.redpanda.ok && runtime.status.elasticsearch.ok)
 }
 
-async function maybeInjectBanner(req: Request, res: Response): Promise<Response> {
-  const url = new URL(req.url)
+const STACK_FIX_STYLE = `<style id="huly-dopame-stack-fix">
+  /* Huly's login wallpaper is position:fixed; on Dopame it paints over the form
+     and intercepts clicks. Keep the image behind the panel. */
+  img.back-image { z-index: 0 !important; pointer-events: none !important; }
+  .bg-image > picture { z-index: 0; pointer-events: none !important; }
+  .panel-base, .form-content { position: relative !important; z-index: 2 !important; }
+</style>`
+
+async function maybeInjectFrontHtml(req: Request, res: Response): Promise<Response> {
   const ct = res.headers.get('content-type') || ''
   if (!ct.includes('text/html')) return res
-  if (!url.pathname.endsWith('.html') && url.pathname !== '/' && !url.pathname.endsWith('/')) {
-    // front SPA index.html is often served for routes
-  }
-  if (runtime.status.redpanda.ok && runtime.status.elasticsearch.ok) return res
-  const banner = bannerSnippet(runtime.status)
-  if (!banner) return res
   const buf = await res.arrayBuffer()
   let html = new TextDecoder().decode(buf)
-  if (html.includes('huly-dopame-banner')) return new Response(html, { status: res.status, headers: res.headers })
-  if (html.includes('<body')) {
-    html = html.replace(/<body[^>]*>/i, (m) => m + banner)
-  } else {
-    html = banner + html
+  if (!html.includes('huly-dopame-stack-fix')) {
+    if (html.includes('</head>')) {
+      html = html.replace('</head>', STACK_FIX_STYLE + '</head>')
+    } else if (html.includes('<body')) {
+      html = html.replace(/<body[^>]*>/i, (m) => m + STACK_FIX_STYLE)
+    } else {
+      html = STACK_FIX_STYLE + html
+    }
+  }
+  const banner = !(runtime.status.redpanda.ok && runtime.status.elasticsearch.ok)
+    ? bannerSnippet(runtime.status)
+    : ''
+  if (banner && !html.includes('huly-dopame-banner')) {
+    if (html.includes('<body')) {
+      html = html.replace(/<body[^>]*>/i, (m) => m + banner)
+    } else {
+      html = banner + html
+    }
   }
   const headers = new Headers(res.headers)
   headers.delete('content-length')
@@ -200,7 +214,7 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
       }
       const res = await proxyHttp(req, target)
       if (target.name === 'front' && req.method === 'GET') {
-        return maybeInjectBanner(req, res)
+        return maybeInjectFrontHtml(req, res)
       }
       return res
     }
