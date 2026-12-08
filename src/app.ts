@@ -13,6 +13,7 @@ import { listChildren, stopAll } from './proc.ts'
 import {
   acquireMutex,
   isPidAlive,
+  isRecordedPidAlive,
   probeCoreServices,
   pruneMembers,
   readState,
@@ -588,6 +589,7 @@ function resignFromStack(): void {
   const got = acquireMutex(3_000)
   let stopShared = !isMember
   let inherited: Record<string, number> = {}
+  let inheritedNs: string | undefined
   try {
     const raw = readState()
     const state = raw ? pruneMembers(raw) : null
@@ -611,6 +613,7 @@ function resignFromStack(): void {
         console.log('[huly] last adapter leaving; bundled services kept for reattach')
       } else {
         inherited = state.servicePids || {}
+        inheritedNs = state.pidNs
         removeState()
         stopShared = true
       }
@@ -625,7 +628,7 @@ function resignFromStack(): void {
     return
   }
   for (const [name, pid] of Object.entries(inherited)) {
-    if (!isPidAlive(pid)) continue
+    if (!isRecordedPidAlive(pid, inheritedNs)) continue
     console.log('[huly] stopping', name, 'pid', pid)
     try {
       process.kill(pid, 'SIGTERM')

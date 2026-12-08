@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tcpProbe, unixProbe } from './ports.ts'
 import { dataDir } from './paths.ts'
@@ -18,6 +18,8 @@ export type StackState = {
   startedAt: string
   /** Shared AF_UNIX sockets in the app data dir (cross-netns). */
   sockets?: Record<string, string>
+  /** PID namespace (/proc/self/ns/pid) the pids above were recorded in. */
+  pidNs?: string
 }
 
 export function statePath(): string {
@@ -26,6 +28,31 @@ export function statePath(): string {
 
 export function lockDirPath(): string {
   return join(dataDir(), 'stack.lock')
+}
+
+let ownPidNs: string | undefined
+
+function readOr(read: () => string): string {
+  try {
+    return read()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * This process's PID namespace; '' where there is none to read (not Linux). The kernel reuses namespace inode
+ * numbers, so the inode is joined by when the namespace's pid 1 started and by the boot.
+ */
+export function pidNamespace(): string {
+  if (ownPidNs === undefined) {
+    const ns = readOr(() => readlinkSync('/proc/self/ns/pid'))
+    const initStat = readOr(() => readFileSync('/proc/1/stat', 'utf8'))
+    const initStart = initStat ? initStat.slice(initStat.lastIndexOf(')') + 2).split(' ')[19] ?? '' : ''
+    const boot = readOr(() => readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim())
+    ownPidNs = ns ? [ns, initStart, boot].join(' ') : ''
+  }
+  return ownPidNs
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -38,15 +65,41 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * A pid read from the state file, recorded in PID namespace `ns`. Each acdes sandbox has its own PID namespace,
+ * and a new one numbers its processes the same way, so a pid left by an adapter that was killed (not shut down)
+ * is usually some other live process here. A pid recorded in another namespace (or by a version that did not
+ * record one) says nothing about this one: treat it as gone.
+ */
+export function isRecordedPidAlive(pid: number, ns: string | undefined): boolean {
+  return (ns ?? '') === pidNamespace() && isPidAlive(pid)
+}
+
 function lockPidPath(): string {
   return join(lockDirPath(), 'pid')
 }
 
-function readLockPid(): number | null {
+/** A lock from another PID namespace cannot be checked by pid: it is stale once it is older than any hold. */
+const FOREIGN_LOCK_STALE_MS = 15_000
+
+function lockHolderAlive(): boolean {
   const path = lockPidPath()
-  if (!existsSync(path)) return null
-  const n = Number(readFileSync(path, 'utf8').trim())
-  return Number.isInteger(n) ? n : null
+  if (!existsSync(path)) return false
+  const [pidText, ns = ''] = readFileSync(path, 'utf8').trim().split('\n')
+  const pid = Number(pidText)
+  if (ns === pidNamespace()) return isPidAlive(pid)
+  try {
+    return Date.now() - statSync(path).mtimeMs < FOREIGN_LOCK_STALE_MS
+  } catch {
+    return false
+  }
+}
+
+function lockHeldByMe(): boolean {
+  const path = lockPidPath()
+  if (!existsSync(path)) return false
+  const [pidText, ns = ''] = readFileSync(path, 'utf8').trim().split('\n')
+  return Number(pidText) === process.pid && ns === pidNamespace()
 }
 
 function sleepSync(ms: number): void {
@@ -60,13 +113,12 @@ export function acquireMutex(timeoutMs = 8_000): boolean {
   while (Date.now() - start < timeoutMs) {
     try {
       mkdirSync(dir)
-      writeFileSync(lockPidPath(), String(process.pid))
+      writeFileSync(lockPidPath(), `${process.pid}\n${pidNamespace()}`)
       return true
     } catch (err) {
       const code = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : ''
       if (code !== 'EEXIST') throw err
-      const holder = readLockPid()
-      if (holder == null || !isPidAlive(holder)) {
+      if (!lockHolderAlive()) {
         try {
           rmSync(dir, { recursive: true, force: true })
         } catch {
@@ -81,8 +133,7 @@ export function acquireMutex(timeoutMs = 8_000): boolean {
 }
 
 export function releaseMutex(): void {
-  const holder = readLockPid()
-  if (holder != null && holder !== process.pid && isPidAlive(holder)) return
+  if (!lockHeldByMe() && lockHolderAlive()) return
   try {
     rmSync(lockDirPath(), { recursive: true, force: true })
   } catch {
@@ -109,7 +160,7 @@ export function readState(): StackState | null {
 export function writeState(state: StackState): void {
   const path = statePath()
   const tmp = path + '.tmp'
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n')
+  writeFileSync(tmp, JSON.stringify({ ...state, pidNs: pidNamespace() }, null, 2) + '\n')
   renameSync(tmp, path)
 }
 
@@ -122,8 +173,8 @@ export function removeState(): void {
 }
 
 export function pruneMembers(state: StackState): StackState {
-  const members = [...new Set(state.members.filter(isPidAlive))]
-  const ownerPid = isPidAlive(state.ownerPid) ? state.ownerPid : members[0] ?? 0
+  const members = [...new Set(state.members.filter((pid) => isRecordedPidAlive(pid, state.pidNs)))]
+  const ownerPid = isRecordedPidAlive(state.ownerPid, state.pidNs) ? state.ownerPid : members[0] ?? 0
   return { ...state, members, ownerPid }
 }
 
