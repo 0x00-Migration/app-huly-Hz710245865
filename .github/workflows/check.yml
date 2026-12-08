@@ -30,7 +30,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Install acdev
         run: |
-          curl -fsSL https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path
+          set -euo pipefail
+          # GitHub-hosted runners cannot resolve pkgs.dopame.ai (DNS NXDOMAIN).
+          # Official install mirror for acdev 1.2.3 (see local install.md):
+          curl -fsSL https://dl.0x00.community/acdev/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path
           echo "$HOME/.acdev/bin" >> "$GITHUB_PATH"
       - run: acdev --version
       - run: bun install --frozen-lockfile
