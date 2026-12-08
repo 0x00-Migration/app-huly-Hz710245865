@@ -129,6 +129,9 @@ for s in account transactor collaborator workspace front fulltext stats rekoni; 
   flatten_svc "$s"
 done
 
+# Dopame model tweaks (Board shows empty status columns by default)
+python3 "$ROOT/scripts/patch-vendor-model.py"
+
 log "vendor ready"
 du -sh "$VENDOR"/* "$VENDOR"/services/* 2>/dev/null | sort -h
 

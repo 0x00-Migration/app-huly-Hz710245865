@@ -1,0 +1,28 @@
+From: Huly Dopame adapter
+Subject: Board view: show empty status columns by default
+
+Upstream IssueKanban hides empty groups (shouldShowAll default false), so a
+fresh board with issues only in Backlog shows a single column and cannot be
+dragged to Todo / In Progress / Done / Canceled without enabling
+"Show empty groups" first. For the Dopame core-feature check we default the
+toggle on for the Kanban viewlet only.
+
+Runtime packages use prebuilt model.json from official images; those are
+patched by scripts/patch-vendor-model.py. This patch applies if/when the
+Rush model is rebuilt from upstream/.
+
+--- a/models/tracker/src/viewlets.ts
++++ b/models/tracker/src/viewlets.ts
+@@ -60,9 +60,11 @@ export const issuesOptions = (kanban: boolean): ViewOptionsModel => ({
+       label: tracker.string.SubIssues
+     },
+     {
+       key: 'shouldShowAll',
+       type: 'toggle',
+-      defaultValue: false,
++      // Dopame: Board needs empty status columns visible so cards can be dragged.
++      defaultValue: kanban,
+       actionTarget: 'category',
+       action: view.function.ShowEmptyGroups,
+       label: view.string.ShowEmptyGroups
+     },

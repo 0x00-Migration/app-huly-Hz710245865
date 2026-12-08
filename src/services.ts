@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { vendorDir, preloadFile, HULY_VERSION, publicOrigin, publicWsOrigin } from './paths.ts'
-import { startProcess, stopOne } from './proc.ts'
+import { startProcess, stopOne, childExitError, logTailSuffix } from './proc.ts'
 import { waitTcp } from './ports.ts'
 import type { AppConfig } from './config.ts'
 import { pgUrl } from './postgres.ts'
@@ -28,13 +28,56 @@ function serviceDir(name: string): string {
   return join(vendorDir(), 'services', name)
 }
 
+/** Keys that bundled Node/Rust services fetch from. Must never contain acde.local. */
+export const SERVER_FETCH_ENV_KEYS = [
+  'ACCOUNTS_URL',
+  'ACCOUNTS_URL_INTERNAL',
+  'STATS_URL',
+  'STATS_API',
+  'REKONI_URL',
+  'COLLABORATOR_URL',
+  'FULLTEXT_URL',
+  'FULLTEXT_DB_URL',
+  'ELASTIC_URL',
+  'UPLOAD_URL',
+  'FILES_URL',
+  'GMAIL_URL',
+  'CALENDAR_URL',
+  'TELEGRAM_URL'
+] as const
+
+/**
+ * Official Live's sandbox netns cannot resolve acde.local (EAI_AGAIN).
+ * Intra-stack fetches must use 127.0.0.1:<port>. Client-facing URLs belong
+ * only in rewritten /config.json, and in TRANSACTOR_URL's external half
+ * (returned to the browser) plus FRONT_URL (invite/login links, not fetched
+ * by the bundled services on the login path).
+ */
+export function serverFetchUrlViolations(env: NodeJS.ProcessEnv): string[] {
+  const hits: string[] = []
+  for (const key of SERVER_FETCH_ENV_KEYS) {
+    const value = env[key] ?? ''
+    if (value.includes('acde.local')) hits.push(`${key}=${value}`)
+  }
+  const transactor = env.TRANSACTOR_URL ?? ''
+  const internal = transactor.split(';')[0] ?? ''
+  if (internal.includes('acde.local')) hits.push(`TRANSACTOR_URL.internal=${internal}`)
+  return hits
+}
+
 export function commonServiceEnv(
   cfg: AppConfig,
   ports: ServicePorts,
   minio: MinioPorts
 ): NodeJS.ProcessEnv {
-  const origin = publicOrigin()
-  const ws = publicWsOrigin(origin)
+  const publicHttp = publicOrigin()
+  const publicWs = publicWsOrigin(publicHttp)
+  const accounts = `http://127.0.0.1:${ports.account}`
+  const transactorWs = `ws://127.0.0.1:${ports.transactor}`
+  const collaboratorWs = `ws://127.0.0.1:${ports.collaborator}`
+  const rekoni = `http://127.0.0.1:${ports.rekoni}`
+  const stats = `http://127.0.0.1:${ports.stats}`
+  const fulltext = `http://127.0.0.1:${ports.fulltext}`
   const db = pgUrl()
   const storage = storageConfig(minio, cfg)
   const queue = cfg.redpanda
@@ -51,29 +94,31 @@ export function commonServiceEnv(
     MODEL_ENABLED: '*',
     MODEL_VERSION: HULY_VERSION,
     VERSION: HULY_VERSION,
-    FRONT_URL: origin,
-    ACCOUNTS_URL: `${origin}/_accounts`,
-    ACCOUNTS_URL_INTERNAL: `http://127.0.0.1:${ports.account}`,
-    TRANSACTOR_URL: `ws://127.0.0.1:${ports.transactor};${ws}/_transactor`,
-    COLLABORATOR_URL: `${ws}/_collaborator`,
-    FULLTEXT_URL: `http://127.0.0.1:${ports.fulltext}`,
+    // Client-facing links only (account invite / transactor metadata). Not fetched by stats/rekoni/workspace.
+    FRONT_URL: publicHttp,
+    ACCOUNTS_URL: accounts,
+    ACCOUNTS_URL_INTERNAL: accounts,
+    // internal;external — account returns the second half to the browser.
+    TRANSACTOR_URL: `${transactorWs};${publicWs}/_transactor`,
+    COLLABORATOR_URL: collaboratorWs,
+    FULLTEXT_URL: fulltext,
     FULLTEXT_DB_URL: cfg.elasticsearch.replace(/\/$/, ''),
     ELASTIC_INDEX_NAME: 'huly_storage_index',
     ELASTIC_URL: cfg.elasticsearch.replace(/\/$/, ''),
-    REKONI_URL: `${origin}/_rekoni`,
-    STATS_URL: `${origin}/_stats`,
-    STATS_API: `${origin}/_stats`,
+    REKONI_URL: rekoni,
+    // Workspace/transactor/rekoni read STATS_URL (not STATS_API) and fetch it.
+    STATS_URL: stats,
+    STATS_API: stats,
     UPLOAD_URL: '/files',
-    GMAIL_URL: `${origin}/_gmail`,
-    CALENDAR_URL: `${origin}/_calendar`,
-    TELEGRAM_URL: `${origin}/_telegram`,
+    GMAIL_URL: '',
+    CALENDAR_URL: '',
+    TELEGRAM_URL: '',
     LOVE_ENDPOINT: '',
     DISABLED_FEATURES: 'auto-translate,mailboxes',
     TITLE: 'Huly',
     DEFAULT_LANGUAGE: 'en',
     LAST_NAME_FIRST: 'true',
     ENABLE_CONSOLE: 'true',
-    // Keep service working files (logs under cwd) in the app data dir; binaries stay in vendor.
   }
 }
 
@@ -88,6 +133,52 @@ function startNodeService(
   const preload = preloadFile()
   const args = ['--require', preload, ...extraArgs, bundle]
   startProcess(name, nodeBin(), args, { env, logName: name })
+}
+
+
+/** Official Live runs the guest under TCG with two cores. Transactor (17MB)
+ * and collaborator (15MB) bundles can take well over 60s to parse if they
+ * start at the same time as the other Node services. */
+const CORE_LISTEN_MS = 240_000
+
+async function waitServices(
+  ports: ServicePorts,
+  names: readonly (keyof ServicePorts)[],
+  timeoutMs: number
+): Promise<void> {
+  const started = Date.now()
+  const results = await Promise.allSettled(
+    names.map((name) =>
+      waitTcp('127.0.0.1', ports[name], timeoutMs, {
+        label: name,
+        running: () => childExitError(name === 'kvs' ? 'hulykvs' : name)
+      }).then(() => {
+        console.log(
+          `[huly] ${name} listening on 127.0.0.1:${ports[name]} after ${Date.now() - started}ms`
+        )
+      })
+    )
+  )
+  const failures: string[] = []
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i]
+    if (r.status === 'rejected') {
+      const err = r.reason
+      const msg = err instanceof Error ? err.message : String(err)
+      failures.push(msg)
+    }
+  }
+  if (failures.length === 0) return
+  const tails: string[] = []
+  for (const name of names) {
+    const procName = name === 'kvs' ? 'hulykvs' : String(name)
+    const tail = logTailSuffix(procName)
+    if (tail) tails.push(tail)
+  }
+  const extra = tails.length ? `\n${tails.join('\n')}` : ''
+  throw new Error(
+    `bundled services failed to listen within ${timeoutMs}ms: ${failures.join(' | ')}${extra}`
+  )
 }
 
 export function startHulykvs(cfg: AppConfig, port: number): void {
@@ -131,6 +222,10 @@ export async function startCoreServices(
     SERVER_PORT: String(ports.account),
     ACCOUNT_PORT: String(ports.account)
   })
+  // Wave 1: smaller services first so the 17MB transactor bundle is not
+  // starved on TCG. Account must be up before later clients talk to it.
+  await waitServices(ports, ['account', 'stats', 'rekoni', 'kvs'], CORE_LISTEN_MS)
+
   startNodeService('transactor', serviceDir('transactor'), [], {
     ...env,
     SERVER_PORT: String(ports.transactor),
@@ -153,20 +248,12 @@ export async function startCoreServices(
     ...env,
     SERVER_PORT: String(ports.front),
     PUBLIC_DIR: serviceDir('front'),
-    // Front talks to account both publicly (browser) and internally.
-    ACCOUNTS_URL: `${publicOrigin()}/_accounts`,
+    // Browser ACCOUNTS_URL comes from rewritten /config.json, not this env.
+    ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`,
     ACCOUNTS_URL_INTERNAL: `http://127.0.0.1:${ports.account}`
   })
 
-  await Promise.all([
-    waitTcp('127.0.0.1', ports.account, 60_000),
-    waitTcp('127.0.0.1', ports.transactor, 60_000),
-    waitTcp('127.0.0.1', ports.collaborator, 60_000),
-    waitTcp('127.0.0.1', ports.front, 60_000),
-    waitTcp('127.0.0.1', ports.stats, 60_000),
-    waitTcp('127.0.0.1', ports.rekoni, 60_000),
-    waitTcp('127.0.0.1', ports.kvs, 60_000)
-  ])
+  await waitServices(ports, ['transactor', 'collaborator', 'front'], CORE_LISTEN_MS)
 }
 
 export async function startFulltext(
@@ -182,7 +269,10 @@ export async function startFulltext(
     ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`,
     REKONI_URL: `http://127.0.0.1:${ports.rekoni}`
   })
-  await waitTcp('127.0.0.1', ports.fulltext, 60_000)
+  await waitTcp('127.0.0.1', ports.fulltext, CORE_LISTEN_MS, {
+    label: 'fulltext',
+    running: () => childExitError('fulltext')
+  })
 }
 
 export function stopFulltext(): void {

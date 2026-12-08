@@ -2,11 +2,25 @@ import type { ExternalStatus } from './health.ts'
 import type { AppConfig } from './config.ts'
 import { HULY_TAG } from './paths.ts'
 
-export function setupPageHtml(cfg: AppConfig, status: ExternalStatus, opts?: { entered?: boolean }): string {
+export type SetupPageOpts = {
+  entered?: boolean
+  stackReady?: boolean
+  stackError?: string | null
+  stackStarting?: boolean
+}
+
+export function setupPageHtml(
+  cfg: AppConfig,
+  status: ExternalStatus,
+  opts?: SetupPageOpts
+): string {
   const rpOk = status.redpanda.ok
   const esOk = status.elasticsearch.ok
-  const ready = rpOk && esOk
-  const title = ready ? 'Huly 外部服务已就绪' : '需要先启动现场安装的服务'
+  const stackError = (opts?.stackError || '').trim()
+  const stackReady = Boolean(opts?.stackReady) && !stackError
+  const externalReady = rpOk && esOk
+  const ready = externalReady && stackReady
+  const title = pageTitle(stackReady, stackError, ready)
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -26,6 +40,16 @@ export function setupPageHtml(cfg: AppConfig, status: ExternalStatus, opts?: { e
     input { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px; border: 1px solid #444; background: #111; color: inherit; }
     button { margin-top: 16px; padding: 8px 14px; border-radius: 8px; border: 0; background: #3b82f6; color: white; font-weight: 600; cursor: pointer; }
     button.secondary { background: #333; margin-left: 8px; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    a.enter-btn {
+      display: inline-block; margin-top: 16px; margin-left: 8px; padding: 8px 14px;
+      border-radius: 8px; background: #333; color: #fff !important; font-weight: 600;
+      text-decoration: none; cursor: pointer;
+    }
+    a.enter-btn:focus, button:focus, input:focus {
+      outline: 2px solid #8cb4ff; outline-offset: 2px;
+    }
+    #enter-status { margin-left: 12px; color: #bbb; }
     code, pre { font-family: ui-monospace, monospace; }
     pre { white-space: pre-wrap; background: #000; padding: 12px; border-radius: 8px; overflow: auto; }
     .note { font-size: 0.9rem; color: #aaa; }
@@ -34,14 +58,16 @@ export function setupPageHtml(cfg: AppConfig, status: ExternalStatus, opts?: { e
 </head>
 <body>
   <main>
-    <h1>${escapeHtml(title)}</h1>
+    <h1 id="page-title">${escapeHtml(title)}</h1>
     <p class="lead">Huly（${escapeHtml(HULY_TAG)}）可以把 PostgreSQL、MinIO 和 hulykvs 随包拉起，但 <strong>Redpanda</strong> 和 <strong>Elasticsearch 7.11 及以后</strong> 不能打进应用包，需要你在这台机器上单独安装并启动。连不上时不会崩溃，只会停在本页并提示要先装好哪个服务。</p>
 
+    <div id="stack-card">${stackCardHtml(stackReady, stackError)}</div>
+
     <div class="card">
-      <div>Redpanda（Kafka 协议）: <strong class="${rpOk ? 'ok' : 'bad'}">${rpOk ? '已连接' : '未连接'}</strong></div>
-      <div class="note">${escapeHtml(status.redpanda.address)} — ${escapeHtml(status.redpanda.detail)}</div>
-      <div style="margin-top:10px">Elasticsearch: <strong class="${esOk ? 'ok' : 'bad'}">${esOk ? '已连接' : '未连接'}</strong></div>
-      <div class="note">${escapeHtml(status.elasticsearch.address)} — ${escapeHtml(status.elasticsearch.detail)}</div>
+      <div>Redpanda（Kafka 协议）: <strong id="rp-ok" class="${rpOk ? 'ok' : 'bad'}">${rpOk ? '已连接' : '未连接'}</strong></div>
+      <div class="note" id="rp-detail">${escapeHtml(status.redpanda.address)} — ${escapeHtml(status.redpanda.detail)}</div>
+      <div style="margin-top:10px">Elasticsearch: <strong id="es-ok" class="${esOk ? 'ok' : 'bad'}">${esOk ? '已连接' : '未连接'}</strong></div>
+      <div class="note" id="es-detail">${escapeHtml(status.elasticsearch.address)} — ${escapeHtml(status.elasticsearch.detail)}</div>
     </div>
 
     <form id="cfg" class="card">
@@ -49,9 +75,9 @@ export function setupPageHtml(cfg: AppConfig, status: ExternalStatus, opts?: { e
       <input id="redpanda" name="redpanda" value="${escapeAttr(cfg.redpanda)}" autocomplete="off" />
       <label for="elasticsearch">Elasticsearch URL（例如 http://127.0.0.1:9200）</label>
       <input id="elasticsearch" name="elasticsearch" value="${escapeAttr(cfg.elasticsearch)}" autocomplete="off" />
-      <button type="submit">保存并重新检查</button>
-      <button type="button" class="secondary" id="open-app">${ready ? '进入 Huly' : '仍进入应用（搜索可能不可用）'}</button>
-      <p class="note">改了地址后，队列相关服务会按新地址重连。若实时索引仍不工作，关掉应用窗口再打开一次。</p>
+      <button type="submit" id="save-btn" tabindex="0">保存并重新检查</button>
+      <span id="enter-slot">${enterSlotHtml(stackReady, stackError, externalReady)}</span>
+      <p class="note">改了地址后，队列相关服务会按新地址重连。若实时索引仍不工作，关掉应用窗口再打开一次。保存后请等随包服务检查完成，不要整页刷新（官方系统上刷新会重启适配进程）。</p>
     </form>
 
     <div class="card">
@@ -63,28 +89,212 @@ export function setupPageHtml(cfg: AppConfig, status: ExternalStatus, opts?: { e
     </div>
   </main>
   <script>
-    const form = document.getElementById('cfg')
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault()
-      const body = {
-        redpanda: document.getElementById('redpanda').value,
-        elasticsearch: document.getElementById('elasticsearch').value
+    function apply(data) {
+      const external = data.external || {}
+      const rp = external.redpanda || {}
+      const es = external.elasticsearch || {}
+      const stackError = (data.stackError || '').trim()
+      const stackReady = Boolean(data.stackReady) && !stackError
+      const externalReady = Boolean(rp.ok) && Boolean(es.ok)
+      const ready = externalReady && stackReady
+      const title = stackError
+        ? 'Huly 随包服务启动失败'
+        : !stackReady
+          ? 'Huly 随包服务尚未就绪'
+          : ready
+            ? 'Huly 外部服务已就绪'
+            : '需要先启动现场安装的服务'
+      document.title = title
+      document.getElementById('page-title').textContent = title
+      document.getElementById('stack-card').innerHTML = stackCard(stackReady, stackError)
+      setConn('rp-ok', 'rp-detail', rp)
+      setConn('es-ok', 'es-detail', es)
+      updateEnterSlot(stackReady, stackError, externalReady)
+      bindEnter()
+    }
+    function setConn(okId, detailId, s) {
+      const ok = document.getElementById(okId)
+      ok.textContent = s.ok ? '已连接' : '未连接'
+      ok.className = s.ok ? 'ok' : 'bad'
+      document.getElementById(detailId).textContent = (s.address || '') + ' — ' + (s.detail || '')
+    }
+    function stackCard(stackReady, stackError) {
+      if (stackError) {
+        return '<div class="card"><div class="bad"><strong>随包服务没有起来</strong></div><p class="note">PostgreSQL、MinIO 或前端没有启动成功。设置页看起来可用，并不代表应用已经就绪。请先根据下面的错误处理，不要直接进入应用。</p><pre>' + escapeHtml(stackError) + '</pre></div>'
       }
-      const res = await fetch('/__huly/api/config', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body)
-      })
-      if (!res.ok) {
-        const t = await res.text()
-        alert('保存失败：' + t)
+      if (!stackReady) {
+        return '<div class="card"><div class="bad"><strong>随包服务尚未就绪</strong></div><p class="note">还在启动，或上次启动没有成功。此页会自动复查，就绪后会出现进入按钮。现场的 Redpanda / Elasticsearch 连不上不会挡住随包服务就绪。</p></div>'
+      }
+      return ''
+    }
+    function enterLabel(externalReady) {
+      return externalReady ? '进入 Huly' : '仍进入应用（搜索可能不可用）'
+    }
+    function enterSlot(stackReady, stackError, externalReady) {
+      if (stackError || !stackReady) {
+        return '<p class="note" id="enter-note">随包服务没有就绪时不能进入应用，否则只会看到前端不可用。正在复查…</p>'
+      }
+      const label = enterLabel(externalReady)
+      return '<a href="/__huly/enter" class="enter-btn" id="open-app" tabindex="0">' + label + '</a>' +
+        '<span id="enter-status" aria-live="polite"></span>' +
+        '<p class="note" id="enter-hint">键盘：Tab 到上面的进入链接后按 Enter。也可在终端执行：<code>acdes open --app huly /__huly/enter</code></p>'
+    }
+    function updateEnterSlot(stackReady, stackError, externalReady) {
+      const slot = document.getElementById('enter-slot')
+      const current = document.getElementById('open-app')
+      const wantLink = stackReady && !stackError
+      if (wantLink && current && current.getAttribute('href') === '/__huly/enter') {
+        if (current.dataset.entering !== '1') current.textContent = enterLabel(externalReady)
         return
       }
-      location.reload()
+      slot.innerHTML = enterSlot(stackReady, stackError, externalReady)
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, function (c) {
+        return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]
+      })
+    }
+    async function fetchStatus() {
+      const res = await fetch('/__huly/api/status')
+      if (!res.ok) throw new Error('status ' + res.status)
+      return res.json()
+    }
+    async function refresh() {
+      try {
+        apply(await fetchStatus())
+      } catch (err) {
+        console.error('[huly] status refresh failed', err)
+      }
+    }
+    async function waitUntilBundledReady() {
+      for (let i = 0; i < 180; i++) {
+        const data = await fetchStatus()
+        apply(data)
+        if (data.stackError) throw new Error(String(data.stackError))
+        if (data.stackReady) return data
+        await new Promise(function (r) { setTimeout(r, 2000) })
+      }
+      throw new Error('等待随包服务就绪超时')
+    }
+    function bindEnter() {
+      const openBtn = document.getElementById('open-app')
+      if (!openBtn || openBtn.dataset.bound === '1') return
+      openBtn.dataset.bound = '1'
+      openBtn.addEventListener('click', function () {
+        openBtn.dataset.entering = '1'
+        openBtn.textContent = '正在进入…'
+        const st = document.getElementById('enter-status')
+        if (st) st.textContent = '正在打开应用页面，请稍候'
+      })
+    }
+    const form = document.getElementById('cfg')
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault()
+      const saveBtn = document.getElementById('save-btn')
+      saveBtn.disabled = true
+      try {
+        const body = {
+          redpanda: document.getElementById('redpanda').value,
+          elasticsearch: document.getElementById('elasticsearch').value
+        }
+        const res = await fetch('/__huly/api/config', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+        if (!res.ok) {
+          const t = await res.text()
+          alert('保存失败：' + t)
+          return
+        }
+        // Do not location.reload() — on official acdes a reload restarts the
+        // adapter and used to hide enter-app behind a stale "尚未就绪" page.
+        await waitUntilBundledReady()
+      } catch (err) {
+        alert('保存或检查失败：' + (err && err.message ? err.message : err))
+      } finally {
+        saveBtn.disabled = false
+      }
     })
-    document.getElementById('open-app').addEventListener('click', () => {
-      location.replace('/?huly_enter=1')
-    })
+    bindEnter()
+    setInterval(refresh, 2000)
+  </script>
+</body>
+</html>`
+}
+
+function pageTitle(stackReady: boolean, stackError: string, allReady: boolean): string {
+  if (stackError) return 'Huly 随包服务启动失败'
+  if (!stackReady) return 'Huly 随包服务尚未就绪'
+  return allReady ? 'Huly 外部服务已就绪' : '需要先启动现场安装的服务'
+}
+
+function stackCardHtml(stackReady: boolean, stackError: string): string {
+  if (stackError) {
+    return `<div class="card"><div class="bad"><strong>随包服务没有起来</strong></div><p class="note">PostgreSQL、MinIO 或前端没有启动成功。设置页看起来可用，并不代表应用已经就绪。请先根据下面的错误处理，不要直接进入应用。</p><pre>${escapeHtml(stackError)}</pre></div>`
+  }
+  if (!stackReady) {
+    return `<div class="card"><div class="bad"><strong>随包服务尚未就绪</strong></div><p class="note">还在启动，或上次启动没有成功。此页会自动复查，就绪后会出现进入按钮。现场的 Redpanda / Elasticsearch 连不上不会挡住随包服务就绪。</p></div>`
+  }
+  return ''
+}
+
+function enterSlotHtml(stackReady: boolean, stackError: string, externalReady: boolean): string {
+  if (stackError || !stackReady) {
+    return '<p class="note" id="enter-note">随包服务没有就绪时不能进入应用，否则只会看到前端不可用。正在复查…</p>'
+  }
+  const label = externalReady ? '进入 Huly' : '仍进入应用（搜索可能不可用）'
+  return `<a href="/__huly/enter" class="enter-btn" id="open-app" tabindex="0">${label}</a><span id="enter-status" aria-live="polite"></span><p class="note" id="enter-hint">键盘：Tab 到上面的进入链接后按 Enter。也可在终端执行：<code>acdes open --app huly /__huly/enter</code></p>`
+}
+
+export function enterWaitPageHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>正在启动随包服务</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+    main { max-width: 640px; margin: 0 auto; padding: 48px 20px; }
+    .note { color: #aaa; }
+    a { color: #8cb4ff; }
+    pre { white-space: pre-wrap; background: #000; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>正在启动随包服务</h1>
+    <p class="note" id="msg">请稍候。官方系统上 PostgreSQL、MinIO 和前端可能需要几分钟。就绪后会自动进入应用。</p>
+    <p><a href="/__huly/enter" id="open-app" tabindex="0">就绪后点此进入</a> · <a href="/__huly/setup">打开设置</a></p>
+    <pre id="err" hidden></pre>
+  </main>
+  <script>
+    async function tick() {
+      try {
+        const ac = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined
+        const res = await fetch('/__huly/api/status', ac ? { signal: ac } : undefined)
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        const data = await res.json()
+        if (data.stackError) {
+          document.getElementById('msg').textContent = '随包服务启动失败。请打开设置查看原因。'
+          const err = document.getElementById('err')
+          err.hidden = false
+          err.textContent = String(data.stackError)
+          return
+        }
+        if (data.stackReady) {
+          document.getElementById('msg').textContent = '正在进入…'
+          location.replace('/__huly/enter')
+          return
+        }
+      } catch (err) {
+        document.getElementById('msg').textContent = '还在等待适配进程：' + (err && err.message ? err.message : err)
+      }
+      setTimeout(tick, 2000)
+    }
+    tick()
   </script>
 </body>
 </html>`

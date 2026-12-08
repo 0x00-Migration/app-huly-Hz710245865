@@ -1,4 +1,4 @@
-import net from 'node:net'
+import { tcpProbe } from './ports.ts'
 import { parseRedpanda, type AppConfig } from './config.ts'
 
 export type ExternalStatus = {
@@ -8,22 +8,9 @@ export type ExternalStatus = {
 
 export async function checkRedpanda(address: string): Promise<{ ok: boolean; detail: string }> {
   const { host, port } = parseRedpanda(address)
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const sock = net.connect({ host, port }, () => {
-        sock.end()
-        resolve()
-      })
-      sock.setTimeout(3000, () => {
-        sock.destroy()
-        reject(new Error(`timeout connecting to ${host}:${port}`))
-      })
-      sock.on('error', reject)
-    })
-    return { ok: true, detail: `connected to ${host}:${port}` }
-  } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : String(err) }
-  }
+  const probe = tcpProbe(host, port, 3)
+  if (probe.ok) return { ok: true, detail: `connected to ${host}:${port}` }
+  return { ok: false, detail: probe.error || `connect refused ${host}:${port}` }
 }
 
 export async function checkElasticsearch(url: string): Promise<{ ok: boolean; detail: string }> {

@@ -16,7 +16,7 @@
 
 ## 改了什么，为什么
 
-上游源码放在 `upstream/`，固定在上述标签。`patches/` 里目前没有补丁：运行所需的调整都放在适配层 `src/` 和入口 `server.ts`，构建时也不改写 `upstream/`。
+上游源码放在 `upstream/`，固定在上述标签。`patches/` 里有看板空列默认显示的补丁说明；运行时预编译 `model.json` 由 `scripts/patch-vendor-model.py` 改写。其余运行所需调整放在适配层 `src/` 和入口 `server.ts`，不直接改写 `upstream/` 工作树。
 
 适配层做了这些事：
 
@@ -29,7 +29,9 @@
 - 登录页壁纸 `img.back-image` 是 `position:fixed`。在 Dopame 上它会盖住登录/注册表单并挡住点击。适配层在 front 的 HTML 里注入一小段 CSS，把壁纸放在表单后面，并关掉壁纸的 pointer-events。
 - 随包的 Huly 服务使用与 `v0.7.426` 相同的官方 Linux 镜像中的 `bundle.js`（以及 front 的 `dist/`、transactor/fulltext 的 `model.json`、workspace 的 init 模板和必要的 native 模块），由 `scripts/prepare-vendor.sh` 取出。这样不必在本机完整构建 Rush 单仓，同时版本与 `upstream/` 对齐。
 
-应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`，两个窗口共用同一个后端和登录状态，以便协同编辑和频道聊天。
+应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`、`capabilities.open: ["huly"]` 和 `backend.lifetime: "app"`（acdev 主机会话里各窗口共用一个后端进程；页面重载不会再拉起一套 PostgreSQL）。适配层还会在数据目录里登记已有栈：若已有后端在跑，后来的适配进程只附着、不再 init 另一份 `pgdata`。页面右下角「New window」会调用 `open('huly', null, { newWindow: true })`（不带 `newWindow` 只会聚焦已有窗口）。单应用 `acdev dev` 时宿主只有一个系统窗口；要并排两个应用窗，用临时桌面会话：`acdev dev --desktop /tmp/dopame-desktop`（`acdev dev --desktop dopame` 会失败，因为 ACDE_PATH 里没有名为 dopame 的桌面包）。
+
+Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Done / Canceled）。这是对上游 `shouldShowAll` 默认关闭的适配：见 `patches/0001-kanban-show-empty-groups-default.patch` 与 `scripts/patch-vendor-model.py`。
 
 ## 随包服务和现场安装服务
 

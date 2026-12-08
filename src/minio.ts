@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { dataDir, vendorDir } from './paths.ts'
-import { startProcess } from './proc.ts'
+import { startProcess, childExitError } from './proc.ts'
 import { waitTcp } from './ports.ts'
 import type { AppConfig } from './config.ts'
 
@@ -39,7 +39,10 @@ export async function startMinio(cfg: AppConfig, ports: MinioPorts): Promise<voi
       logName: 'minio'
     }
   )
-  await waitTcp('127.0.0.1', ports.api, 30_000)
+  await waitTcp('127.0.0.1', ports.api, 60_000, {
+    label: 'minio',
+    running: () => childExitError('minio')
+  })
 }
 
 export function storageConfig(ports: MinioPorts, cfg: AppConfig): string {

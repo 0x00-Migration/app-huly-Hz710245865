@@ -258,6 +258,11 @@
                   "minimum": 0,
                   "maximum": 65535
                 },
+                "lifetime": {
+                  "type": "string",
+                  "enum": ["window", "app"],
+                  "description": "window (default: each window has its own backend, restarted when the page reloads) or app (the app's windows share one backend that page reloads and navigations leave running; it stops with the last window; host sessions only, an acdes session keeps one per window)"
+                },
                 "files": {
                   "type": "array",
                   "items": {
@@ -577,6 +582,11 @@
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 65535
+                      },
+                      "lifetime": {
+                        "type": "string",
+                        "enum": ["window", "app"],
+                        "description": "window (default: each window has its own backend, restarted when the page reloads) or app (the app's windows share one backend that page reloads and navigations leave running; it stops with the last window; host sessions only, an acdes session keeps one per window)"
                       },
                       "files": {
                         "type": "array",

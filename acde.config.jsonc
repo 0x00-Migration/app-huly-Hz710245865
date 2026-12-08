@@ -9,7 +9,7 @@
   "multiple": true,
   "heapMb": 2048,
   "size": [1280, 800],
-  "capabilities": {},
+  "capabilities": { "open": ["huly"] },
   "optional": [],
   "services": [],
   "requests": [],
@@ -17,6 +17,7 @@
   "backend": {
     "entry": "server.ts",
     "port": 3000,
-    "files": ["vendor", "src/listen-localhost.cjs"]
+    "lifetime": "app",
+    "files": ["vendor", "src/listen-localhost.cjs", "scripts/libpg-geteuid-shim.so", "scripts/tcp-unix-bridge.py"]
   }
 }

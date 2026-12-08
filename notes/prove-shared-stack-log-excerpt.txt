@@ -1,0 +1,74 @@
+/tmp/huly-proof-member.log:2:[huly] attaching to existing stack postgres 46859 ports {
+/tmp/huly-proof-owner.log:3:[huly] stack role owner pid 535874
+/tmp/huly-proof-owner.log:18:[huly] started postgres pid=535940
+--- status ---
+
+/tmp/huly-proof-status1.json:
+{
+  "version": "v0.7.426",
+  "dataDir": "/tmp/huly-stack-proof",
+  "ports": {
+    "account": 45225,
+    "transactor": 45105,
+    "collaborator": 53753,
+    "front": 39563,
+    "fulltext": 48805,
+    "stats": 39445,
+    "rekoni": 47291,
+    "kvs": 59151
+  },
+  "minio": {
+    "api": 33887
+  },
+  "postgres": 46859,
+  "stackRole": "owner",
+  "stackReady": true,
+  "external": {
+    "redpanda": {
+      "ok": true,
+      "detail": "connected to 127.0.0.1:9092",
+      "address": "127.0.0.1:9092"
+    },
+    "elasticsearch": {
+      "ok": true,
+      "detail": "cluster status yellow",
+      "address": "http://127.0.0.1:9200"
+    }
+  },
+  "fulltextStarted": true
+}
+
+/tmp/huly-proof-status2.json:
+{
+  "version": "v0.7.426",
+  "dataDir": "/tmp/huly-stack-proof",
+  "ports": {
+    "account": 45225,
+    "transactor": 45105,
+    "collaborator": 53753,
+    "front": 39563,
+    "fulltext": 48805,
+    "stats": 39445,
+    "rekoni": 47291,
+    "kvs": 59151
+  },
+  "minio": {
+    "api": 33887
+  },
+  "postgres": 46859,
+  "stackRole": "member",
+  "stackReady": true,
+  "external": {
+    "redpanda": {
+      "ok": true,
+      "detail": "connected to 127.0.0.1:9092",
+      "address": "127.0.0.1:9092"
+    },
+    "elasticsearch": {
+      "ok": true,
+      "detail": "cluster status yellow",
+      "address": "http://127.0.0.1:9200"
+    }
+  },
+  "fulltextStarted": true
+}

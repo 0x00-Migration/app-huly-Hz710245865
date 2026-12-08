@@ -1,16 +1,32 @@
 import type { Server } from 'bun'
+import http from 'node:http'
+import net from 'node:net'
+import { existsSync } from 'node:fs'
 import type { ServicePorts } from './services.ts'
+import { localTcpPortForSocket } from './unix-bridge.ts'
 
-export type RouteTarget = { name: string; port: number; stripPrefix?: string; websocket?: boolean }
+export type RouteTarget = {
+  name: string
+  port: number
+  socketPath?: string
+  stripPrefix?: string
+  websocket?: boolean
+}
 
-export function routesFor(ports: ServicePorts): { match: (path: string) => RouteTarget | null } {
+export type SocketMap = Record<string, string>
+
+export function routesFor(
+  ports: ServicePorts,
+  sockets: SocketMap = {}
+): { match: (path: string) => RouteTarget } {
+  const sock = (name: string): string | undefined => sockets[name] || undefined
   const list: Array<{ prefix?: string; regex?: RegExp; target: RouteTarget }> = [
-    { prefix: '/_accounts', target: { name: 'account', port: ports.account, stripPrefix: '/_accounts' } },
-    { prefix: '/_transactor', target: { name: 'transactor', port: ports.transactor, stripPrefix: '/_transactor', websocket: true } },
-    { prefix: '/_collaborator', target: { name: 'collaborator', port: ports.collaborator, stripPrefix: '/_collaborator', websocket: true } },
-    { prefix: '/_rekoni', target: { name: 'rekoni', port: ports.rekoni, stripPrefix: '/_rekoni' } },
-    { prefix: '/_stats', target: { name: 'stats', port: ports.stats, stripPrefix: '/_stats' } },
-    { regex: /^\/eyJ/, target: { name: 'transactor', port: ports.transactor, websocket: true } }
+    { prefix: '/_accounts', target: { name: 'account', port: ports.account, socketPath: sock('account'), stripPrefix: '/_accounts' } },
+    { prefix: '/_transactor', target: { name: 'transactor', port: ports.transactor, socketPath: sock('transactor'), stripPrefix: '/_transactor', websocket: true } },
+    { prefix: '/_collaborator', target: { name: 'collaborator', port: ports.collaborator, socketPath: sock('collaborator'), stripPrefix: '/_collaborator', websocket: true } },
+    { prefix: '/_rekoni', target: { name: 'rekoni', port: ports.rekoni, socketPath: sock('rekoni'), stripPrefix: '/_rekoni' } },
+    { prefix: '/_stats', target: { name: 'stats', port: ports.stats, socketPath: sock('stats'), stripPrefix: '/_stats' } },
+    { regex: /^\/eyJ/, target: { name: 'transactor', port: ports.transactor, socketPath: sock('transactor'), websocket: true } }
   ]
   return {
     match(path: string) {
@@ -20,7 +36,7 @@ export function routesFor(ports: ServicePorts): { match: (path: string) => Route
         }
         if (item.regex && item.regex.test(path)) return item.target
       }
-      return { name: 'front', port: ports.front }
+      return { name: 'front', port: ports.front, socketPath: sock('front') }
     }
   }
 }
@@ -47,60 +63,121 @@ const HOP = new Set([
   'host'
 ])
 
-function forwardHeaders(src: Headers, host: string): Headers {
-  const h = new Headers()
+function headersObject(src: Headers, host: string): Record<string, string> {
+  const out: Record<string, string> = {}
   src.forEach((value, key) => {
     if (HOP.has(key.toLowerCase())) return
-    h.set(key, value)
+    out[key] = value
   })
-  h.set('host', host)
-  h.set('x-forwarded-host', src.get('host') ?? 'acde.local')
-  h.set('x-forwarded-proto', 'http')
-  return h
+  out.host = host
+  out['x-forwarded-host'] = src.get('x-forwarded-host') || src.get('host') || 'acde.local'
+  out['x-forwarded-proto'] = src.get('x-forwarded-proto') || 'http'
+  return out
 }
 
+function destOpts(target: RouteTarget): { socketPath: string } | { host: string; port: number } {
+  // Prefer a live unix socket (second window, other netns). If the file is
+  // missing, fall back to 127.0.0.1 so the first window (same netns) still
+  // works — official Live once had only a subset of stack-sockets/*.sock.
+  if (target.socketPath && existsSync(target.socketPath)) return { socketPath: target.socketPath }
+  return { host: '127.0.0.1', port: target.port }
+}
+
+function openDestSocket(dest: { socketPath: string } | { host: string; port: number }): net.Socket {
+  // Direct connect so NODE_USE_ENV_PROXY / HTTP_PROXY cannot intercept.
+  if ('socketPath' in dest) return net.connect({ path: dest.socketPath })
+  return net.connect({ host: dest.host, port: dest.port })
+}
+
+/**
+ * Reverse-proxy to a bundled service over TCP 127.0.0.1 or a shared AF_UNIX
+ * socket. Uses node:http.request so we do not go through Bun.fetch — that
+ * auto-decompresses gzip but still forwards Content-Encoding: gzip (scripts
+ * then fail in the official webview) and honours HTTP_PROXY (official Live
+ * may intercept loopback).
+ */
 export async function proxyHttp(req: Request, target: RouteTarget): Promise<Response> {
   const url = new URL(req.url)
   const path = targetPath(url, target)
-  const dest = `http://127.0.0.1:${target.port}${path}`
-  const headers = forwardHeaders(req.headers, `127.0.0.1:${target.port}`)
-  const init: RequestInit = {
-    method: req.method,
-    headers,
-    redirect: 'manual'
-  }
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    init.body = req.body
-    // @ts-expect-error duplex is required to stream a request body in fetch
-    init.duplex = 'half'
-  }
-  try {
-    const res = await fetch(dest, init)
-    const out = new Headers()
-    res.headers.forEach((value, key) => {
-      if (HOP.has(key.toLowerCase())) return
-      out.append(key, value)
+  const dest = destOpts(target)
+  const host = 'socketPath' in dest ? '127.0.0.1' : `127.0.0.1:${target.port}`
+  const headers = headersObject(req.headers, host)
+  const body =
+    req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.from(await req.arrayBuffer())
+
+  return await new Promise<Response>((resolve) => {
+    const opts: http.RequestOptions = {
+      ...dest,
+      method: req.method,
+      path,
+      headers,
+      agent: false,
+      timeout: 15_000,
+      createConnection: (_options, callback) => {
+        const sock = openDestSocket(dest)
+        let done = false
+        const finish = (err: Error | null) => {
+          if (done) return
+          done = true
+          callback(err as Error, sock)
+        }
+        sock.once('error', (err) => finish(err))
+        sock.once('connect', () => finish(null))
+        return sock
+      }
+    }
+    const up = http.request(opts, (res) => {
+      const out = new Headers()
+      for (const [key, value] of Object.entries(res.headers)) {
+        if (!value || HOP.has(key.toLowerCase())) continue
+        for (const item of Array.isArray(value) ? value : [value]) out.append(key, item)
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          res.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)))
+          res.on('end', () => {
+            try {
+              controller.close()
+            } catch {
+              // already closed
+            }
+          })
+          res.on('error', (err) => controller.error(err))
+        },
+        cancel() {
+          res.destroy()
+        }
+      })
+      resolve(new Response(stream, { status: res.statusCode ?? 502, statusText: res.statusMessage, headers: out }))
     })
-    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out })
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return new Response(`upstream ${target.name} unavailable: ${msg}`, {
-      status: 502,
-      headers: { 'content-type': 'text/plain; charset=utf-8' }
+    up.on('error', (err) => {
+      resolve(
+        new Response(`upstream ${target.name} unavailable: ${err.message}`, {
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8' }
+        })
+      )
     })
-  }
+    if (body && body.length) up.write(body)
+    up.end()
+  })
 }
 
-export type WsData = { target: string; headers: Record<string, string>; protocol?: string }
+export type WsData = { url: string; headers: Record<string, string>; protocol?: string }
 
 export function isWebSocketRequest(req: Request): boolean {
   const upgrade = req.headers.get('upgrade')
   return !!upgrade && upgrade.toLowerCase() === 'websocket'
 }
 
-export function wsTargetUrl(req: Request, target: RouteTarget): string {
+function upstreamWsUrl(req: Request, target: RouteTarget): string {
   const url = new URL(req.url)
-  return `ws://127.0.0.1:${target.port}${targetPath(url, target)}`
+  const path = targetPath(url, target)
+  if (target.socketPath) {
+    const port = localTcpPortForSocket(target.socketPath)
+    return `ws://127.0.0.1:${port}${path}`
+  }
+  return `ws://127.0.0.1:${target.port}${path}`
 }
 
 export function attachWsProxy(server: Server, req: Request, target: RouteTarget): boolean {
@@ -111,7 +188,7 @@ export function attachWsProxy(server: Server, req: Request, target: RouteTarget)
     if (v) headers[name] = v
   }
   const protocol = req.headers.get('sec-websocket-protocol') || undefined
-  const data: WsData = { target: wsTargetUrl(req, target), headers, protocol }
+  const data: WsData = { url: upstreamWsUrl(req, target), headers, protocol }
   return server.upgrade(req, { data })
 }
 
@@ -131,7 +208,7 @@ export function wsHandlers() {
         headers: ws.data.headers
       }
       if (ws.data.protocol) opts.protocols = ws.data.protocol.split(',').map((s) => s.trim())
-      const peer = new WebSocket(ws.data.target, opts)
+      const peer = new WebSocket(ws.data.url, opts)
       ws._peer = peer
       peer.binaryType = 'arraybuffer'
       peer.addEventListener('open', () => {
