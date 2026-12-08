@@ -9,10 +9,12 @@ import { vendorDir } from './paths.ts'
  * The raw front index is only 419 bytes and already has the two webpack
  * script tags, but they are written as `<script defer="defer" src="...">`.
  * On official Live, front.log showed GET /?huly_enter=1 200 419 and no
- * subsequent JS requests, while injected inline/module snippets (banner,
- * New window) still ran. This rewrites those tags into classic, blocking
- * `<script src>` at the end of <body>, which a minimal HTML script loader
- * is more likely to fetch.
+ * subsequent JS requests, while type=module snippets (New window) still ran.
+ * Rewriting those tags into classic `<script src>` still left a blank page —
+ * the Live window appears not to execute classic external script tags at all.
+ * So we strip classic src tags and inject a type=module loader that fetches
+ * each bundle in order and (0, eval)s it in global scope. Existing
+ * type=module snippets are left untouched.
  */
 
 export const STACK_FIX_STYLE = `<style id="huly-dopame-stack-fix">
@@ -87,12 +89,28 @@ export function listExternalScriptSrcs(html: string): string[] {
   const re = new RegExp(SRC_SCRIPT_RE.source, 'gi')
   let m: RegExpExecArray | null
   while ((m = re.exec(html))) out.push(m[3])
+  if (!out.length) {
+    const m2 = /id="huly-dopame-script-loader">[\s\S]*?const srcs = (\[[\s\S]*?\]);/.exec(html)
+    if (m2) {
+      try {
+        const parsed = JSON.parse(m2[1]) as unknown
+        if (Array.isArray(parsed)) for (const s of parsed) if (typeof s === 'string') out.push(s)
+      } catch {
+        // ignore malformed loader payload
+      }
+    }
+  }
   return out
 }
 
 /**
- * Move external classic scripts to the end of <body> without defer/async.
- * Leaves inline and type=module snippets (banner helpers, New window) alone.
+ * Strip classic external <script src> tags and inject a type=module loader
+ * that loads them in order. Leaves inline and type=module snippets alone.
+ *
+ * Why not rewrite to bare <script src>? Official Live skipped those too
+ * (blank page, no bundle GETs). A type=module loader can fetch() each
+ * bundle then (0, eval) it in global scope — createElement('script')+src
+ * would still be a classic external script, which this window does not run.
  */
 export function normalizeFrontScripts(html: string): string {
   const srcs: string[] = []
@@ -103,9 +121,21 @@ export function normalizeFrontScripts(html: string): string {
     return ''
   })
   if (!srcs.length) return html
-  const tags = srcs.map((src) => `<script src="${src}"></script>`).join('')
-  if (stripped.includes('</body>')) return stripped.replace('</body>', `${tags}</body>`)
-  return stripped + tags
+  // Array-join keeps the loader body free of nested template literals. Official
+  // Live skips classic <script src>, so load via fetch then (0, eval) in global scope.
+  const loader = [
+    '<script type="module" id="huly-dopame-script-loader">',
+    `const srcs = ${JSON.stringify(srcs)};`,
+    'for (const src of srcs) {',
+    '  const res = await fetch(src);',
+    "  if (!res.ok) throw new Error('[huly] script fetch failed ' + src + ' ' + res.status);",
+    '  const code = await res.text();',
+    '  (0, eval)(code);',
+    '}',
+    '</script>',
+  ].join('\n')
+  if (stripped.includes('</body>')) return stripped.replace('</body>', `${loader}</body>`)
+  return stripped + loader
 }
 
 export function prepareFrontHtml(rawHtml: string, banner = ''): string {

@@ -129,8 +129,68 @@ for s in account transactor collaborator workspace front fulltext stats rekoni; 
   flatten_svc "$s"
 done
 
+# --- hulykvs (Rust; pin matches vendor-src / upstream v0.3.2) ---
+HULYKVS_COMMIT="${HULYKVS_COMMIT:-8ce808776476915918056ae26984075f9709658a}"
+hulykvs_bin="$VENDOR/hulykvs/hulykvs"
+hulykvs_src="$ROOT/vendor-src/hulykvs"
+if [[ -x "$hulykvs_bin" ]]; then
+  log "hulykvs already present"
+else
+  log "hulykvs (commit ${HULYKVS_COMMIT})"
+  if [[ ! -f "$hulykvs_src/Cargo.toml" ]]; then
+    mkdir -p "$ROOT/vendor-src"
+    if [[ -d "$hulykvs_src/.git" ]]; then
+      git -C "$hulykvs_src" fetch --depth 1 origin "$HULYKVS_COMMIT"
+      git -C "$hulykvs_src" checkout --force "$HULYKVS_COMMIT"
+    else
+      rm -rf "$hulykvs_src"
+      git clone --depth 1 https://github.com/hcengineering/hulykvs.git "$hulykvs_src"
+      git -C "$hulykvs_src" fetch --depth 1 origin "$HULYKVS_COMMIT"
+      git -C "$hulykvs_src" checkout --force "$HULYKVS_COMMIT"
+    fi
+  fi
+  if ! command -v cargo >/dev/null; then
+    echo "cargo not found; install Rust (1.85+) to build hulykvs" >&2
+    exit 1
+  fi
+  (
+    cd "$hulykvs_src"
+    cargo build --locked --release -p hulykvs_server --bin hulykvs
+  )
+  built="$hulykvs_src/target/release/hulykvs"
+  test -x "$built"
+  mkdir -p "$VENDOR/hulykvs"
+  install -m 0755 "$built" "$hulykvs_bin"
+  "$hulykvs_bin" --help >/dev/null 2>&1 || true
+  test -x "$hulykvs_bin"
+fi
+
 # Dopame model tweaks (Board shows empty status columns by default)
 python3 "$ROOT/scripts/patch-vendor-model.py"
+
+# Final required-file check (empty cache must still pass)
+need_exec=(
+  "$VENDOR/postgres/bin/postgres"
+  "$VENDOR/postgres/bin/initdb"
+  "$VENDOR/minio/minio"
+  "$VENDOR/hulykvs/hulykvs"
+)
+for f in "${need_exec[@]}"; do
+  if [[ ! -x "$f" ]]; then
+    echo "missing or not executable: $f" >&2
+    exit 1
+  fi
+done
+for s in account transactor collaborator workspace front fulltext stats rekoni; do
+  if [[ ! -f "$VENDOR/services/$s/bundle.js" ]]; then
+    echo "missing: $VENDOR/services/$s/bundle.js" >&2
+    exit 1
+  fi
+done
+if [[ ! -d "$VENDOR/services/front/dist" ]]; then
+  echo "missing: $VENDOR/services/front/dist" >&2
+  exit 1
+fi
 
 log "vendor ready"
 du -sh "$VENDOR"/* "$VENDOR"/services/* 2>/dev/null | sort -h

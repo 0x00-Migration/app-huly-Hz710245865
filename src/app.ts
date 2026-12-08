@@ -531,8 +531,15 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
 
       const bundled = await refreshBundledStatus()
       const entering = url.searchParams.get('huly_enter') === '1'
+      const isEntry = req.method === 'GET' &&
+        (url.pathname === '/' || url.pathname === '/index.html')
       if (!bundled.ready && req.method === 'GET' && !isWebSocketRequest(req)) {
         // Do not proxy to a mid-restart / not-yet-listening front.
+        // Only the document entry may render setup/wait HTML; asset/API GETs
+        // must not be rewritten into the setup page (wrong Content-Type).
+        if (!isEntry) {
+          return new Response('bundled services not ready', { status: 503 })
+        }
         if (entering) {
           return new Response(enterWaitPageHtml(), { headers: htmlHeaders() })
         }
@@ -548,7 +555,7 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
 
       await runtime.ready
 
-      if ((await wantsSetup(url, bundled)) && req.method === 'GET' && !isWebSocketRequest(req)) {
+      if (isEntry && !isWebSocketRequest(req) && (await wantsSetup(url, bundled))) {
         const status = await refreshExternal()
         const latest = await refreshBundledStatus()
         if (await wantsSetup(url, latest)) {

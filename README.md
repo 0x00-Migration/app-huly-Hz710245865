@@ -57,13 +57,20 @@ Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Do
 
 ## 准备随包二进制
 
-`vendor/` 不进 git，体积较大。在运行或 `acdev build` 之前先执行：
+`vendor/` 不进 git，体积较大。本地干净构建与 CI 共用同一入口：在运行或 `acdev build` 之前先执行：
 
 ```sh
 ./scripts/prepare-vendor.sh
 ```
 
-它会下载 PostgreSQL 和 MinIO，并提取 `hardcoreeng/*:v0.7.426` 的服务包。hulykvs 需要在本机用 Rust 1.88+ 编译（仓库里的 `vendor-src/hulykvs`）；如果 `vendor/hulykvs/hulykvs` 已经存在则不必重编。
+它会：
+
+1. 下载 PostgreSQL 与 MinIO（Linux x86_64）
+2. 提取 `hardcoreeng/*:v0.7.426` 的服务包（含 front `dist/`、model、native 模块）
+3. 若 `vendor/hulykvs/hulykvs` 尚不可执行，则从 `vendor-src/hulykvs`（固定 commit `8ce8087…`，对应上游 v0.3.2；缺目录时按该 commit clone）执行 `cargo build --locked --release -p hulykvs_server --bin hulykvs`，以 0755 安装到 `vendor/hulykvs/hulykvs`
+4. 应用看板模型补丁，并检查上述必需文件都在
+
+已有可执行的 `vendor/hulykvs/hulykvs` 或服务包时会跳过对应步骤（缓存可复用）；空缓存也必须能走通。需要本机 Rust（edition 2024 / 约 1.85+）与 Docker（抽镜像）。Redpanda / Elasticsearch 仍现场部署，不进 `vendor/`。
 
 ## 核心功能怎么验
 
