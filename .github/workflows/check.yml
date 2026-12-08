@@ -56,9 +56,15 @@ jobs:
           file "$root/vendor/hulykvs/hulykvs" | grep -q 'x86-64'
           echo "package vendor check ok"
           du -sh .acde
+      # upload-artifact rejects paths with ":" (NTFS-safe rules). Huly vendor
+      # ships card:types:... init-script names, so ship one archive instead.
+      - name: Pack .acde for artifact upload
+        run: |
+          set -euo pipefail
+          tar -C .acde -czf "huly-${GITHUB_SHA}.acde.tgz" .
+          ls -lh "huly-${GITHUB_SHA}.acde.tgz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}
-          path: .acde/
-          include-hidden-files: true
+          path: huly-${{ github.sha }}.acde.tgz
           retention-days: 30
