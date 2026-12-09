@@ -25,6 +25,21 @@ export const SELF_ID = randomBytes(8).toString('hex')
 /** e.g. "pid:[4026532283]"; '' when /proc is not available (macOS dev). */
 export const SELF_NS = readNs()
 
+function readNetNs(): string {
+  try {
+    return readlinkSync('/proc/self/ns/net')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Network namespace of this adapter, e.g. "net:[4026532290]". Each acdes
+ * window has its own; bundled services listen on 127.0.0.1 inside the
+ * namespace of the window that started them.
+ */
+export const SELF_NETNS = readNetNs()
+
 /** An adapter is considered gone when its heartbeat is older than this. */
 export const PEER_TTL_MS = 60_000
 export const HEARTBEAT_MS = 10_000

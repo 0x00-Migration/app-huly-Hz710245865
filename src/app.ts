@@ -35,7 +35,8 @@ import { prepareFrontHtml, preparedEnterHtml } from './front-html.ts'
 import { dataDir, HULY_TAG, publicOrigin } from './paths.ts'
 import { currentSocketMap, ensureUnixBridges } from './unix-bridge.ts'
 import { reapStaleStack, serviceNeedle } from './stale-stack.ts'
-import { HEARTBEAT_MS, SELF_ID, SELF_NS, pidCmdline, pidMatches, signalIfMatches } from './identity.ts'
+import { HEARTBEAT_MS, SELF_ID, SELF_NETNS, SELF_NS, pidCmdline, pidMatches, signalIfMatches } from './identity.ts'
+import { reindexAllWorkspacesOnce } from './fulltext-reindex.ts'
 import { mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 
@@ -57,6 +58,8 @@ export type Runtime = {
   sockets: Record<string, string>
   /** Broker the queue services were started with and whether it was reachable then. */
   queue: { broker: string; ok: boolean; stale?: string } | null
+  /** Network namespace the shared stack's services listen in (see hostsStack). */
+  stackNetNs: string | null
   ready: Promise<void>
 }
 
@@ -90,7 +93,23 @@ export const runtime: Runtime = {
   stackError: null,
   sockets: {},
   queue: null,
+  stackNetNs: null,
   ready: Promise.resolve()
+}
+
+/**
+ * True when this adapter runs in the network namespace where the shared
+ * stack's services listen. fulltext, transactor and workspace reach account,
+ * stats, rekoni, PostgreSQL and MinIO at 127.0.0.1:<port>, which exists only
+ * in that namespace. An adapter in another window (even one that took over
+ * as owner) must never start them: a fulltext started there could not reach
+ * account ("Workspace not available for token"), yet it joined the Kafka
+ * consumer group, took the tx partition and silently dropped new issues.
+ * Legacy state without netNs: only the adapter that runs PostgreSQL itself.
+ */
+export function hostsStack(): boolean {
+  if (runtime.stackNetNs) return !!SELF_NETNS && runtime.stackNetNs === SELF_NETNS
+  return childRunning('postgres')
 }
 
 function sleep(ms: number): Promise<void> {
@@ -289,6 +308,20 @@ async function ensureQueueServicesCurrent(): Promise<void> {
   if (queueRestart) return queueRestart
   if (Date.now() < queueRetryAt) return
   const broker = runtime.cfg.redpanda
+  if (!hostsStack()) {
+    // Starting transactor/workspace here would put them in a namespace where
+    // the rest of the stack is unreachable.
+    if (!q?.stale) {
+      console.warn('[huly] queue services run in another window\'s sandbox; not restarting them from here')
+      runtime.queue = {
+        broker: q?.broker ?? broker,
+        ok: false,
+        stale: '队列服务在另一个窗口的沙箱里运行，无法从这里重启；请关闭所有 Huly 窗口后重新打开'
+      }
+    }
+    queueRetryAt = Date.now() + 60_000
+    return
+  }
   queueRestart = (async () => {
     const state = readState()
     console.log('[huly] redpanda reachable at', broker, '; restarting queue services (started with', q, ')')
@@ -336,6 +369,8 @@ async function maybeStartFulltext(): Promise<void> {
   await externalStatus()
   if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
   void ensureQueueServicesCurrent()
+  // Only the window whose sandbox holds the stack manages fulltext (see hostsStack).
+  if (!hostsStack()) return
   if (fulltextStarting) return
   const want = { redpanda: runtime.cfg.redpanda, elasticsearch: runtime.cfg.elasticsearch }
   if (runtime.fulltextStarted) {
@@ -368,6 +403,11 @@ async function maybeStartFulltext(): Promise<void> {
       runtime.fulltextWith = want
       console.log('[huly] fulltext started')
       await publishStackState({ status: 'ready', fulltextStarted: true })
+      // Recover documents whose index events earlier builds may have lost
+      // (a fulltext in another window's sandbox consumed and dropped them).
+      void reindexAllWorkspacesOnce(runtime.cfg, runtime.ports.fulltext).catch((err) =>
+        console.error('[huly] fulltext reindex failed; will retry on next fulltext start', err)
+      )
     } catch (err) {
       stopOne('fulltext')
       fulltextRetryAt = Date.now() + 60_000
@@ -398,6 +438,7 @@ function applyStackState(state: StackState): void {
     runtime.sockets = state.sockets
   }
   if (state.queue) runtime.queue = state.queue
+  if (state.netNs) runtime.stackNetNs = state.netNs
 }
 
 /**
@@ -433,8 +474,11 @@ async function publishStackState(patch: Partial<Pick<StackState, 'status' | 'ful
       postgres: pgPort(),
       fulltextStarted: patch.fulltextStarted ?? runtime.fulltextStarted,
       fulltextWith: runtime.fulltextWith ?? prev?.fulltextWith,
-      servicePids: mergedServicePids(prev),
-      pidNs: SELF_NS,
+      // Process records belong to the window that hosts the stack; an owner
+      // in another window must not replace them with its own namespace.
+      servicePids: hostsStack() ? mergedServicePids(prev) : (prev?.servicePids ?? {}),
+      pidNs: hostsStack() ? SELF_NS : prev?.pidNs,
+      netNs: runtime.stackNetNs ?? prev?.netNs,
       startedAt: prev?.startedAt ?? new Date().toISOString(),
       sockets: Object.keys(runtime.sockets).length ? runtime.sockets : prev?.sockets,
       queue: runtime.queue ?? prev?.queue
@@ -505,6 +549,7 @@ async function attachOrClaimStack(): Promise<'attach' | 'claim'> {
         fulltextStarted: false,
         servicePids: {},
         pidNs: SELF_NS,
+        netNs: SELF_NETNS || undefined,
         startedAt: new Date().toISOString()
       })
       return 'claim'
@@ -682,6 +727,7 @@ export async function startStack(): Promise<void> {
     claimed = true
     runtime.stackRole = 'owner'
     runtime.stackError = null
+    runtime.stackNetNs = SELF_NETNS || null
     if (listChildren().length > 0) {
       // Re-claim after our own stack broke: never run two sets of services.
       stopAll('SIGTERM')
@@ -993,7 +1039,8 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
           queue: runtime.queue,
           tasks: taskUsage(),
           sockets: runtime.sockets,
-          adapter: { id: SELF_ID, pid: process.pid, pidNs: SELF_NS }
+          adapter: { id: SELF_ID, pid: process.pid, pidNs: SELF_NS, netNs: SELF_NETNS, hostsStack: hostsStack() },
+          stackNetNs: runtime.stackNetNs
         }
         return Response.json(payload)
       }

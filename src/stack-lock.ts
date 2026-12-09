@@ -36,6 +36,12 @@ export type StackState = {
   peers?: Record<string, Peer>
   /** PID namespace servicePids belong to. */
   pidNs?: string
+  /**
+   * Network namespace the bundled services listen in (127.0.0.1 there). Set
+   * once when a stack is claimed; only an adapter in this namespace can start
+   * services that must reach the others over 127.0.0.1 (fulltext, queue).
+   */
+  netNs?: string
   /** Redpanda/ES addresses fulltext was started with. */
   fulltextWith?: { redpanda: string; elasticsearch: string }
 }

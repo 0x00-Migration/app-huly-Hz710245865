@@ -314,6 +314,106 @@ if (process.platform === 'linux') {
   check('bundled services never get a localPorts port', lp.every((p) => !picked.has(p)))
 }
 
+// --- 12. fulltext / queue services only from the window that hosts the stack
+// Regression for CES 2026-12-09: an adapter in another window became owner,
+// started a second fulltext in its own network namespace (127.0.0.1 account
+// and stats unreachable: "Workspace not available for token"), and that
+// fulltext acknowledged and dropped the tx of a new issue (MIGRA-2).
+{
+  const { SELF_NETNS } = await import('../src/identity.ts')
+  const { systemToken, SYSTEM_ACCOUNT_UUID } = await import('../src/fulltext-reindex.ts')
+  const { createHmac } = await import('node:crypto')
+
+  // fake Kafka (ApiVersions ok) and ES (green) so both on-site checks pass
+  const broker = net.createServer((sock) => {
+    let buf = Buffer.alloc(0)
+    sock.on('data', (c) => {
+      buf = Buffer.concat([buf, c])
+      if (buf.length < 4 || buf.length < 4 + buf.readInt32BE(0)) return
+      const body = Buffer.alloc(10)
+      body.writeInt32BE(buf.readInt32BE(8), 0)
+      const frame = Buffer.alloc(4)
+      frame.writeInt32BE(body.length, 0)
+      sock.end(Buffer.concat([frame, body]))
+    })
+  })
+  const es = http.createServer((_q, r) => {
+    r.writeHead(200, { 'content-type': 'application/json' })
+    r.end('{"status":"green"}')
+  })
+  servers.push(broker, es)
+  const kp = await listen(broker)
+  const ep = await listen(es)
+  app.runtime.cfg = { ...app.runtime.cfg, redpanda: `127.0.0.1:${kp}`, elasticsearch: `http://127.0.0.1:${ep}` }
+
+  const attempts: string[] = []
+  const origError = console.error
+  const origWarn = console.warn
+  const capture = (...a: unknown[]) => attempts.push(a.map(String).join(' '))
+  const tryStart = async () => {
+    attempts.length = 0
+    console.error = capture
+    console.warn = capture
+    try {
+      await app.refreshExternal()
+      await new Promise((r) => setTimeout(r, 300))
+    } finally {
+      console.error = origError
+      console.warn = origWarn
+    }
+    return attempts.some((l) => l.includes('fulltext failed to start'))
+  }
+
+  app.runtime.stackRole = 'owner'
+  app.runtime.stackReady = true
+  app.runtime.fulltextStarted = false
+  app.runtime.queue = { broker: app.runtime.cfg.redpanda, ok: true }
+
+  app.runtime.stackNetNs = 'net:[another-window]'
+  check('owner in another window does not host the stack', !app.hostsStack())
+  check('owner in another window never starts fulltext', !(await tryStart()), attempts)
+
+  app.runtime.stackNetNs = null
+  check('legacy state: adapter without its own PostgreSQL does not host the stack', !app.hostsStack())
+  check('legacy state: no fulltext start without own PostgreSQL', !(await tryStart()), attempts)
+
+  app.runtime.queue = { broker: 'old:9092', ok: false }
+  app.runtime.stackNetNs = 'net:[another-window]'
+  await tryStart()
+  await new Promise((r) => setTimeout(r, 200))
+  check(
+    'owner in another window does not restart queue services, says why',
+    !!app.runtime.queue?.stale && !attempts.some((l) => l.includes('restarting queue services')),
+    app.runtime.queue
+  )
+
+  if (SELF_NETNS) {
+    app.runtime.stackNetNs = SELF_NETNS
+    app.runtime.queue = { broker: app.runtime.cfg.redpanda, ok: true }
+    check('adapter in the stack namespace hosts the stack', app.hostsStack())
+    // vendor/ is absent here, so the start attempt itself fails - that it is attempted is the point
+    check('adapter in the stack namespace does start fulltext', await tryStart(), attempts)
+  } else {
+    console.log('skip same-namespace fulltext start check (no /proc on', process.platform + ')')
+  }
+  app.runtime.stackRole = 'none'
+  app.runtime.stackReady = false
+
+  // system token for PUT /api/v1/reindex: same claims/algorithm as server-token generateToken
+  const ws = '0b6ff0c8-6d1c-4e8b-9a0f-3d8a2a1f6e11'
+  const tok = systemToken('s3cret', ws)
+  const [h, p, s] = tok.split('.')
+  const dec = (x: string) => JSON.parse(Buffer.from(x.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'))
+  const expect = createHmac('sha256', 's3cret').update(`${h}.${p}`).digest('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
+  check('reindex token: HS256 header', dec(h).alg === 'HS256' && dec(h).typ === 'JWT', dec(h))
+  check(
+    'reindex token: system account, workspace, service fulltext',
+    dec(p).account === SYSTEM_ACCOUNT_UUID && dec(p).workspace === ws && dec(p).extra?.service === 'fulltext',
+    dec(p)
+  )
+  check('reindex token: signature', s === expect)
+}
+
 for (const s of servers) s.close()
 rmSync(data, { recursive: true, force: true })
 if (failed) {
