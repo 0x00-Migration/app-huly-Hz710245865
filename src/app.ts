@@ -7,9 +7,12 @@ import {
   startCoreServices,
   startFulltext,
   stopFulltext,
+  startQueueService,
+  waitTransactor,
+  QUEUE_SERVICES,
   type ServicePorts
 } from './services.ts'
-import { listChildren, stopAll } from './proc.ts'
+import { listChildren, stopAll, stopOne } from './proc.ts'
 import {
   acquireMutex,
   isPidAlive,
@@ -27,8 +30,9 @@ import {
 import { routesFor, proxyHttp, isWebSocketRequest, attachWsProxy, wsHandlers } from './proxy.ts'
 import { setupPageHtml, bannerSnippet, enterWaitPageHtml } from './setup-page.ts'
 import { prepareFrontHtml, preparedEnterHtml } from './front-html.ts'
-import { dataDir, HULY_TAG } from './paths.ts'
+import { dataDir, HULY_TAG, publicOrigin } from './paths.ts'
 import { currentSocketMap, ensureUnixBridges } from './unix-bridge.ts'
+import { reapStaleStack } from './stale-stack.ts'
 import { mkdirSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 
@@ -46,6 +50,8 @@ export type Runtime = {
   stackError: string | null
   /** Shared AF_UNIX sockets for bundled services (cross-netns). */
   sockets: Record<string, string>
+  /** Broker the queue services were started with and whether it was reachable then. */
+  queue: { broker: string; ok: boolean } | null
   ready: Promise<void>
 }
 
@@ -77,6 +83,7 @@ export const runtime: Runtime = {
   stackReady: false,
   stackError: null,
   sockets: {},
+  queue: null,
   ready: Promise.resolve()
 }
 
@@ -98,9 +105,79 @@ async function allocatePorts(): Promise<void> {
   runtime.minio.console = await freePort()
 }
 
+let queueRestart: Promise<void> | null = null
+
+/**
+ * transactor / workspace build their Kafka client from QUEUE_CONFIG once at
+ * start. If Redpanda was down then (or the address changed on the setup
+ * page), workspace kept failing with ECONNREFUSED / KafkaJSNumberOfRetriesExceeded
+ * forever. Once Redpanda is reachable at the configured address, restart them.
+ */
+async function ensureQueueServicesCurrent(): Promise<void> {
+  if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
+  if (!runtime.status.redpanda.ok) return
+  const q = runtime.queue
+  if (q && q.ok && q.broker === runtime.cfg.redpanda) return
+  if (queueRestart) return queueRestart
+  queueRestart = (async () => {
+    console.log('[huly] redpanda reachable at', runtime.cfg.redpanda, '; restarting queue services (started with', q, ')')
+    const state = readState()
+    const own = new Set(listChildren().map((c) => c.proc.pid))
+    const pids: number[] = []
+    for (const name of QUEUE_SERVICES) {
+      for (const c of listChildren()) if (c.name === name && c.proc.pid) pids.push(c.proc.pid)
+      stopOne(name)
+      const pid = state?.servicePids?.[name]
+      if (pid && pid !== process.pid && !own.has(pid) && isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGTERM')
+        } catch {
+          // ignore
+        }
+        pids.push(pid)
+      }
+    }
+    const deadline = Date.now() + 10_000
+    while (pids.some(isPidAlive) && Date.now() < deadline) await sleep(200)
+    for (const pid of pids.filter(isPidAlive)) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+    for (const name of QUEUE_SERVICES) startQueueService(name, runtime.cfg, runtime.ports, runtime.minio)
+    await waitTransactor(runtime.ports)
+    runtime.queue = { broker: runtime.cfg.redpanda, ok: true }
+    publishStackState({ status: 'ready' })
+    console.log('[huly] queue services restarted against', runtime.cfg.redpanda)
+  })()
+    .catch((err) => console.error('[huly] queue service restart failed', err))
+    .finally(() => {
+      queueRestart = null
+    })
+  return queueRestart
+}
+
+let queueWatch: ReturnType<typeof setInterval> | null = null
+
+/** Pages inside the app do not poll /__huly/api/status, so watch Redpanda here. */
+function watchQueue(): void {
+  if (queueWatch) return
+  queueWatch = setInterval(() => {
+    const q = runtime.queue
+    if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
+    if (q && q.ok && q.broker === runtime.cfg.redpanda && runtime.fulltextStarted) return
+    void maybeStartFulltext().catch(() => {})
+  }, 10_000)
+  const t = queueWatch as unknown as { unref?: () => void }
+  t.unref?.()
+}
+
 async function maybeStartFulltext(): Promise<void> {
   runtime.status = await checkExternal(runtime.cfg)
   if (runtime.stackRole === 'member' || !runtime.stackReady) return
+  void ensureQueueServicesCurrent()
   if (runtime.status.redpanda.ok && runtime.status.elasticsearch.ok && !runtime.fulltextStarted) {
     try {
       await startFulltext(runtime.cfg, runtime.ports, runtime.minio)
@@ -129,6 +206,16 @@ function applyStackState(state: StackState): void {
   if (state.sockets && Object.keys(state.sockets).length > 0) {
     runtime.sockets = state.sockets
   }
+  if (state.queue) runtime.queue = state.queue
+}
+
+/** Keep still-alive pids recorded by earlier owners; this process's own children win. */
+function mergedServicePids(prev: Record<string, number> | undefined): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [name, pid] of Object.entries(prev ?? {})) {
+    if (pid !== process.pid && isPidAlive(pid)) out[name] = pid
+  }
+  return { ...out, ...childPids() }
 }
 
 function publishStackState(patch: Partial<Pick<StackState, 'status' | 'fulltextStarted'>> = {}): void {
@@ -150,9 +237,10 @@ function publishStackState(patch: Partial<Pick<StackState, 'status' | 'fulltextS
       minio: runtime.minio,
       postgres: pgPort(),
       fulltextStarted: patch.fulltextStarted ?? runtime.fulltextStarted,
-      servicePids: childPids(),
+      servicePids: mergedServicePids(prev?.servicePids),
       startedAt: prev?.startedAt ?? new Date().toISOString(),
-      sockets: Object.keys(runtime.sockets).length ? runtime.sockets : prev?.sockets
+      sockets: Object.keys(runtime.sockets).length ? runtime.sockets : prev?.sockets,
+      queue: runtime.queue ?? prev?.queue
     })
   } finally {
     releaseMutex()
@@ -162,6 +250,9 @@ function publishStackState(patch: Partial<Pick<StackState, 'status' | 'fulltextS
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
+
+/** Previous (dead-owner) stack state seen when this process claimed the stack. */
+let staleState: StackState | null = null
 
 async function attachOrClaimStack(): Promise<'attach' | 'claim'> {
   const deadline = Date.now() + 90_000
@@ -188,6 +279,11 @@ async function attachOrClaimStack(): Promise<'attach' | 'claim'> {
         // Another adapter already owns or is starting the stack. Do not init another pgdata.
         waitForOwner = true
       } else {
+        if (state) {
+          const probe = await probeCoreServices(state.ports, state.postgres, state.minio.api, state.sockets)
+          console.log('[huly] previous stack not attachable; status', state.status, 'missing', probe.missing)
+        }
+        staleState = state
         writeState({
           version: 1,
           status: 'starting',
@@ -256,6 +352,7 @@ export async function startStack(): Promise<void> {
     runtime.stackReady = true
     runtime.stackError = null
     runtime.status = await checkExternal(runtime.cfg)
+    watchQueue()
     return
   }
 
@@ -267,15 +364,24 @@ export async function startStack(): Promise<void> {
     console.log('[huly] data dir', dataDir())
     console.log('[huly] stack role owner pid', process.pid)
     console.log('[huly] ports', runtime.ports, 'minio', runtime.minio, 'postgres', databasePort)
-    initAndStartPostgres(databasePort)
+    const reaped = await reapStaleStack(staleState)
+    staleState = null
+    if (reaped.reusePostgresPort) {
+      setPgPort(reaped.reusePostgresPort)
+    } else {
+      initAndStartPostgres(databasePort)
+    }
     await waitPostgres()
     await startMinio(runtime.cfg, runtime.minio)
+    runtime.status = await checkExternal(runtime.cfg)
+    runtime.queue = { broker: runtime.cfg.redpanda, ok: runtime.status.redpanda.ok }
     await startCoreServices(runtime.cfg, runtime.ports, runtime.minio)
     runtime.sockets = await ensureUnixBridges(runtime.ports, pgPort(), runtime.minio)
     runtime.stackReady = true
     runtime.stackError = null
     await maybeStartFulltext()
     publishStackState({ status: 'ready' })
+    watchQueue()
   } catch (err) {
     abandonClaim()
     runtime.stackRole = 'none'
@@ -385,11 +491,48 @@ function decodeProxiedBody(res: Response, buf: Buffer): Buffer {
   return buf
 }
 
-function clientOrigins(req: Request): { http: string; ws: string } {
-  const host = (req.headers.get('x-forwarded-host') || req.headers.get('host') || 'acde.local')
-    .split(',')[0]
-    .trim()
-  const proto = (req.headers.get('x-forwarded-proto') || 'http').split(',')[0].trim()
+function isBareLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1'
+}
+
+function originOf(value: string | null): URL | null {
+  if (!value) return null
+  try {
+    const u = new URL(value)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Origin the webview can actually reach for browser-side URLs in /config.json.
+ *
+ * The official acdes webview forwards page requests to this adapter with
+ * `Host: localhost` (no port). Echoing that gives `http://localhost/_accounts`,
+ * which acdes maps to port 80 (`80.sock`) — nothing listens there, so sign-up
+ * failed with "Failed to fetch". A bare loopback Host is therefore never used:
+ * prefer X-Forwarded-Host, then the page's Origin/Referer, then the public
+ * origin the pages are served from (http://acde.local by default).
+ */
+export function clientOrigins(req: Request): { http: string; ws: string } {
+  const forwardedHost = (req.headers.get('x-forwarded-host') || '').split(',')[0].trim()
+  const forwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim()
+  const hostHeader = (req.headers.get('host') || '').trim()
+  let proto = forwardedProto || 'http'
+  let host = forwardedHost || hostHeader
+  if (!host || isBareLoopbackHost(host)) {
+    const page = originOf(req.headers.get('origin')) || originOf(req.headers.get('referer'))
+    if (page && !isBareLoopbackHost(page.host)) {
+      host = page.host
+      proto = page.protocol.replace(/:$/, '')
+    } else {
+      const pub = new URL(publicOrigin())
+      host = pub.host
+      proto = pub.protocol.replace(/:$/, '')
+    }
+  }
   const http = `${proto}://${host}`
   const ws = proto === 'https' ? `wss://${host}` : `ws://${host}`
   return { http, ws }
@@ -574,8 +717,8 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
       if (isWebSocketRequest(req)) {
         const server = serverRef.current
         if (!server) return new Response('server not ready', { status: 503 })
-        if (attachWsProxy(server, req, target)) return undefined as unknown as Response
-        return new Response('upgrade failed', { status: 400 })
+        if (await attachWsProxy(server, req, target)) return undefined as unknown as Response
+        return new Response('websocket upstream unavailable', { status: 502 })
       }
       const res = await proxyHttp(req, target)
       if (target.name === 'front' && req.method === 'GET') {

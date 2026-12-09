@@ -18,6 +18,8 @@ export type StackState = {
   startedAt: string
   /** Shared AF_UNIX sockets in the app data dir (cross-netns). */
   sockets?: Record<string, string>
+  /** Redpanda address the queue services (transactor, workspace) were started with, and whether it was reachable then. */
+  queue?: { broker: string; ok: boolean }
 }
 
 export function statePath(): string {

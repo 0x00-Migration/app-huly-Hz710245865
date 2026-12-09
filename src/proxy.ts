@@ -170,17 +170,18 @@ export function isWebSocketRequest(req: Request): boolean {
   return !!upgrade && upgrade.toLowerCase() === 'websocket'
 }
 
-function upstreamWsUrl(req: Request, target: RouteTarget): string {
+async function upstreamWsUrl(req: Request, target: RouteTarget): Promise<string> {
   const url = new URL(req.url)
   const path = targetPath(url, target)
-  if (target.socketPath) {
-    const port = localTcpPortForSocket(target.socketPath)
+  if (target.socketPath && existsSync(target.socketPath)) {
+    const port = await localTcpPortForSocket(target.socketPath)
     return `ws://127.0.0.1:${port}${path}`
   }
   return `ws://127.0.0.1:${target.port}${path}`
 }
 
-export function attachWsProxy(server: Server, req: Request, target: RouteTarget): boolean {
+/** Resolves false (never throws) when the upstream cannot be prepared. */
+export async function attachWsProxy(server: Server, req: Request, target: RouteTarget): Promise<boolean> {
   const headers: Record<string, string> = {}
   const pass = ['cookie', 'authorization', 'sec-websocket-protocol', 'user-agent', 'origin']
   for (const name of pass) {
@@ -188,7 +189,14 @@ export function attachWsProxy(server: Server, req: Request, target: RouteTarget)
     if (v) headers[name] = v
   }
   const protocol = req.headers.get('sec-websocket-protocol') || undefined
-  const data: WsData = { url: upstreamWsUrl(req, target), headers, protocol }
+  let upstream: string
+  try {
+    upstream = await upstreamWsUrl(req, target)
+  } catch (err) {
+    console.error('[huly] websocket upstream for', target.name, 'unavailable:', err instanceof Error ? err.message : err)
+    return false
+  }
+  const data: WsData = { url: upstream, headers, protocol }
   return server.upgrade(req, { data })
 }
 

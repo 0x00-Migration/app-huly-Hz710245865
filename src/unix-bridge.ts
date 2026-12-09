@@ -126,11 +126,29 @@ export function stopUnixBridges(): void {
 
 type LocalShim = { port: number; proc: ReturnType<typeof spawn> }
 const localShims = new Map<string, LocalShim>()
+const pendingShims = new Map<string, Promise<number>>()
 
-/** In this process's netns, listen on 127.0.0.1 and splice to a shared unix socket. */
-export function localTcpPortForSocket(path: string): number {
+const SHIM_TIMEOUT_MS = 10_000
+
+/**
+ * In this process's netns, listen on 127.0.0.1 and splice to a shared unix socket.
+ *
+ * Async on purpose: the python shim reports "PORT <n>" on stdout, and stdout
+ * 'data' events only fire when the event loop runs. A synchronous wait
+ * (Atomics.wait) never sees them and always timed out after 5s, which threw
+ * out of the WebSocket upgrade and crashed the adapter.
+ */
+export function localTcpPortForSocket(path: string): Promise<number> {
   const hit = localShims.get(path)
-  if (hit && hit.proc.exitCode == null && hit.proc.signalCode == null) return hit.port
+  if (hit && hit.proc.exitCode == null && hit.proc.signalCode == null) return Promise.resolve(hit.port)
+  const pending = pendingShims.get(path)
+  if (pending) return pending
+  const promise = spawnShim(path).finally(() => pendingShims.delete(path))
+  pendingShims.set(path, promise)
+  return promise
+}
+
+function spawnShim(path: string): Promise<number> {
   const script = bridgeScript()
   const proc = spawn('python3', [script, 'tcp', path], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -145,41 +163,50 @@ export function localTcpPortForSocket(path: string): number {
   })
   proc.unref()
   const started = Date.now()
-  // Read synchronously via a tiny spin on the first stdout chunk is awkward;
-  // use a file the script also writes... we parse stdout with a sync wait below.
-  const bufs: Buffer[] = []
-  let text = ''
-  const port = (() => {
-    const deadline = Date.now() + 5000
-    // Bun/node: we cannot easily sleep-sync wait for spawn stdio in all runtimes
-    // without Atomics.wait. Use a SharedArrayBuffer sleep plus a busy poll
-    // after attaching a data listener — the listener may already have fired.
-    proc.stdout?.on('data', (c: Buffer) => {
-      bufs.push(c)
+  return new Promise<number>((resolve, reject) => {
+    let text = ''
+    let done = false
+    const finish = (err: Error | null, port?: number) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (err) {
+        try {
+          proc.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        reject(err)
+        return
+      }
+      localShims.set(path, { port: port!, proc })
+      proc.once('exit', () => {
+        if (localShims.get(path)?.proc === proc) localShims.delete(path)
+      })
+      resolve(port!)
+    }
+    const onText = (c: Buffer) => {
       text += c.toString('utf8')
-    })
+      const m = /PORT (\d+)/.exec(text)
+      if (!m) return
+      const port = Number(m[1])
+      if (!Number.isInteger(port) || port <= 0) {
+        finish(new Error(`local tcp shim for ${path} returned a bad port`))
+        return
+      }
+      finish(null, port)
+    }
+    proc.stdout?.on('data', onText)
     proc.stderr?.on('data', (c: Buffer) => {
       text += c.toString('utf8')
     })
-    const spin = new Int32Array(new SharedArrayBuffer(4))
-    while (Date.now() < deadline) {
-      const m = /PORT (\d+)/.exec(text)
-      if (m) return Number(m[1])
-      if (proc.exitCode != null || proc.signalCode != null) break
-      Atomics.wait(spin, 0, 0, 20)
-    }
-    const m = /PORT (\d+)/.exec(text)
-    if (m) return Number(m[1])
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // ignore
-    }
-    throw new Error(`local tcp shim for ${path} failed after ${Date.now() - started}ms: ${text.slice(-400)}`)
-  })()
-  if (!Number.isInteger(port) || port <= 0) {
-    throw new Error(`local tcp shim for ${path} returned a bad port`)
-  }
-  localShims.set(path, { port, proc })
-  return port
+    proc.once('error', (err) => finish(new Error(`local tcp shim for ${path} failed to spawn: ${err.message}`)))
+    proc.once('exit', (code, signal) =>
+      finish(new Error(`local tcp shim for ${path} exited code=${code} signal=${signal}: ${text.slice(-400)}`))
+    )
+    const timer = setTimeout(
+      () => finish(new Error(`local tcp shim for ${path} failed after ${Date.now() - started}ms: ${text.slice(-400)}`)),
+      SHIM_TIMEOUT_MS
+    )
+  })
 }

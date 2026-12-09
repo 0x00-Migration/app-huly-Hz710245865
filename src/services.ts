@@ -201,6 +201,39 @@ export function startHulykvs(cfg: AppConfig, port: number): void {
   )
 }
 
+/** Bundled services that hold a Kafka (Redpanda) client built from QUEUE_CONFIG at start. */
+export const QUEUE_SERVICES = ['transactor', 'workspace'] as const
+export type QueueServiceName = (typeof QUEUE_SERVICES)[number]
+
+export function startQueueService(
+  name: QueueServiceName,
+  cfg: AppConfig,
+  ports: ServicePorts,
+  minio: MinioPorts
+): void {
+  const env = commonServiceEnv(cfg, ports, minio)
+  if (name === 'transactor') {
+    startNodeService('transactor', serviceDir('transactor'), [], {
+      ...env,
+      SERVER_PORT: String(ports.transactor),
+      MODEL_JSON: join(serviceDir('transactor'), 'model.json'),
+      ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`
+    })
+    return
+  }
+  const initDir = join(serviceDir('workspace'), 'init-scripts')
+  startNodeService('workspace', serviceDir('workspace'), [], {
+    ...env,
+    ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`,
+    INIT_REPO_DIR: existsSync(initDir) ? initDir : undefined
+  })
+}
+
+/** Wait until the transactor listens again after a queue-service restart. */
+export async function waitTransactor(ports: ServicePorts): Promise<void> {
+  await waitServices(ports, ['transactor'], CORE_LISTEN_MS)
+}
+
 export async function startCoreServices(
   cfg: AppConfig,
   ports: ServicePorts,
@@ -226,24 +259,14 @@ export async function startCoreServices(
   // starved on TCG. Account must be up before later clients talk to it.
   await waitServices(ports, ['account', 'stats', 'rekoni', 'kvs'], CORE_LISTEN_MS)
 
-  startNodeService('transactor', serviceDir('transactor'), [], {
-    ...env,
-    SERVER_PORT: String(ports.transactor),
-    MODEL_JSON: join(serviceDir('transactor'), 'model.json'),
-    ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`
-  })
+  startQueueService('transactor', cfg, ports, minio)
   startNodeService('collaborator', serviceDir('collaborator'), [], {
     ...env,
     COLLABORATOR_PORT: String(ports.collaborator),
     ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`,
     SERVICE_ID: 'collaborator-service'
   })
-  const initDir = join(serviceDir('workspace'), 'init-scripts')
-  startNodeService('workspace', serviceDir('workspace'), [], {
-    ...env,
-    ACCOUNTS_URL: `http://127.0.0.1:${ports.account}`,
-    INIT_REPO_DIR: existsSync(initDir) ? initDir : undefined
-  })
+  startQueueService('workspace', cfg, ports, minio)
   startNodeService('front', serviceDir('front'), [], {
     ...env,
     SERVER_PORT: String(ports.front),
