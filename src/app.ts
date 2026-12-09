@@ -1,4 +1,4 @@
-import { loadConfig, saveConfig, type AppConfig } from './config.ts'
+import { configMtime, loadConfig, parseElasticsearch, parseRedpanda, saveConfig, type AppConfig } from './config.ts'
 import { checkExternal, type ExternalStatus } from './health.ts'
 import { freePort } from './ports.ts'
 import { initAndStartPostgres, waitPostgres, pgPort, setPgPort } from './postgres.ts'
@@ -6,23 +6,25 @@ import { startMinio, type MinioPorts } from './minio.ts'
 import {
   startCoreServices,
   startFulltext,
-  stopFulltext,
   startQueueService,
   waitTransactor,
   QUEUE_SERVICES,
   type ServicePorts
 } from './services.ts'
-import { listChildren, stopAll, stopOne } from './proc.ts'
+import { childRunning, listChildren, restartPending, setShuttingDown, stopAll, stopOne } from './proc.ts'
 import {
   acquireMutex,
   isPidAlive,
+  otherLivePeers,
+  ownerAlive,
   probeCoreServices,
   pruneMembers,
   readState,
   releaseMutex,
   removeState,
-  stackServicesAlive,
+  selfPeer,
   tcpOpen,
+  withStackLock,
   writeState,
   type CoreProbeResult,
   type StackState
@@ -32,8 +34,9 @@ import { setupPageHtml, bannerSnippet, enterWaitPageHtml } from './setup-page.ts
 import { prepareFrontHtml, preparedEnterHtml } from './front-html.ts'
 import { dataDir, HULY_TAG, publicOrigin } from './paths.ts'
 import { currentSocketMap, ensureUnixBridges } from './unix-bridge.ts'
-import { reapStaleStack } from './stale-stack.ts'
-import { mkdirSync } from 'node:fs'
+import { reapStaleStack, serviceNeedle } from './stale-stack.ts'
+import { HEARTBEAT_MS, SELF_ID, SELF_NS, pidCmdline, pidMatches, signalIfMatches } from './identity.ts'
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 
 export type Runtime = {
@@ -42,6 +45,8 @@ export type Runtime = {
   minio: MinioPorts
   status: ExternalStatus
   fulltextStarted: boolean
+  /** Redpanda/ES the running fulltext was started with (null = unknown). */
+  fulltextWith: { redpanda: string; elasticsearch: string } | null
   /** owner starts postgres/services; member only proxies to that stack. */
   stackRole: 'none' | 'owner' | 'member'
   /** True only after this process has finished attach-or-start. */
@@ -51,7 +56,7 @@ export type Runtime = {
   /** Shared AF_UNIX sockets for bundled services (cross-netns). */
   sockets: Record<string, string>
   /** Broker the queue services were started with and whether it was reachable then. */
-  queue: { broker: string; ok: boolean } | null
+  queue: { broker: string; ok: boolean; stale?: string } | null
   ready: Promise<void>
 }
 
@@ -79,12 +84,21 @@ export const runtime: Runtime = {
     elasticsearch: { ok: false, address: '', detail: 'starting' }
   },
   fulltextStarted: false,
+  fulltextWith: null,
   stackRole: 'none',
   stackReady: false,
   stackError: null,
   sockets: {},
   queue: null,
   ready: Promise.resolve()
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
 async function allocatePorts(): Promise<void> {
@@ -105,13 +119,167 @@ async function allocatePorts(): Promise<void> {
   runtime.minio.console = await freePort()
 }
 
+// ------------------------------------------------------ external status ---
+//
+// Cached for a few seconds and shared between concurrent callers: the setup
+// page of every window polls /__huly/api/status every 2 s, and each check
+// used to block the event loop for up to 3 s when Redpanda was down.
+
+let extCache: { key: string; at: number; value: ExternalStatus } | null = null
+let extInflight: { key: string; promise: Promise<ExternalStatus> } | null = null
+const EXT_TTL_MS = 3_000
+
+function extKey(): string {
+  return `${runtime.cfg.redpanda}\n${runtime.cfg.elasticsearch}`
+}
+
+function decorate(status: ExternalStatus): ExternalStatus {
+  const stale = runtime.queue?.stale
+  if (!stale || !status.redpanda.ok) return status
+  return {
+    ...status,
+    redpanda: { ...status.redpanda, detail: `${status.redpanda.detail}; ${stale}` }
+  }
+}
+
+export async function externalStatus(force = false): Promise<ExternalStatus> {
+  const key = extKey()
+  if (!force && extCache && extCache.key === key && Date.now() - extCache.at < EXT_TTL_MS) {
+    return decorate(extCache.value)
+  }
+  if (extInflight && extInflight.key === key) return decorate(await extInflight.promise)
+  const promise = checkExternal(runtime.cfg)
+  extInflight = { key, promise }
+  try {
+    const value = await promise
+    if (extKey() === key) {
+      extCache = { key, at: Date.now(), value }
+      runtime.status = value
+    }
+    return decorate(value)
+  } finally {
+    if (extInflight?.promise === promise) extInflight = null
+  }
+}
+
+// ------------------------------------------------ foreign-process helpers ---
+
+/** Pids visible in this PID namespace whose cmdline contains `needle`. */
+function findPids(needle: string): number[] {
+  const out: number[] = []
+  let entries: string[] = []
+  try {
+    entries = readdirSync('/proc')
+  } catch {
+    return out
+  }
+  for (const e of entries) {
+    if (!/^\d+$/.test(e)) continue
+    const pid = Number(e)
+    if (pid === process.pid) continue
+    if (pidCmdline(pid).includes(needle)) out.push(pid)
+  }
+  return out
+}
+
+async function serviceListening(name: string): Promise<boolean> {
+  const port = (runtime.ports as Record<string, number>)[name]
+  return port ? tcpOpen('127.0.0.1', port) : false
+}
+
+/**
+ * Stop a bundled service we may not have started ourselves (we took over
+ * ownership). Only processes provably ours (cmdline) in this namespace are
+ * signalled.
+ *
+ * Returns true only when the service is provably stopped. A service that is
+ * not visible here may well be running in another window's PID/net namespace
+ * (where our TCP probe cannot see it either); then this returns false and the
+ * caller must NOT start a second copy (a second workspace/transactor would
+ * consume the same Kafka topics).
+ */
+async function stopService(name: string, state: StackState | null): Promise<boolean> {
+  if (childRunning(name) || restartPending(name)) {
+    stopOne(name)
+    for (let i = 0; i < 50 && childRunning(name); i++) await sleep(200)
+    if (childRunning(name)) stopOne(name, 'SIGKILL')
+    return true
+  }
+  const needle = serviceNeedle(name)
+  const pids = new Set(findPids(needle))
+  const recorded = state?.servicePids?.[name]
+  if (recorded && pidMatches(recorded, needle)) pids.add(recorded)
+  if (pids.size > 0) {
+    for (const pid of pids) signalIfMatches(pid, needle, 'SIGTERM')
+    const deadline = Date.now() + 10_000
+    while ([...pids].some(isPidAlive) && Date.now() < deadline) await sleep(200)
+    for (const pid of pids) signalIfMatches(pid, needle, 'SIGKILL')
+    return true
+  }
+  // Invisible here. That proves "stopped" only if the stack's processes were
+  // recorded in this very PID namespace and nothing listens on its port.
+  if (!state?.pidNs || state.pidNs !== SELF_NS) return false
+  return !(await serviceListening(name))
+}
+
+// ------------------------------------------------------------ task budget ---
+
+/**
+ * Tasks (processes + threads) used vs. allowed in this adapter's cgroup.
+ * acdes limits an app to 256 tasks, and its localPorts forwarder (Redpanda /
+ * Elasticsearch) may break near that limit, so this is reported in
+ * /__huly/api/status and logged when it gets close.
+ */
+export function taskUsage(): { current: number; max: number | null } | null {
+  const read = (p: string): string | null => {
+    try {
+      return readFileSync(p, 'utf8').trim()
+    } catch {
+      return null
+    }
+  }
+  const dirs = ['/sys/fs/cgroup']
+  const cg = read('/proc/self/cgroup')
+  const rel = cg
+    ?.split(String.fromCharCode(10))
+    .find((l) => l.startsWith('0::'))
+    ?.slice(3)
+    .trim()
+  if (rel && rel !== '/') dirs.push(`/sys/fs/cgroup${rel}`)
+  for (const d of dirs.reverse()) {
+    const cur = read(`${d}/pids.current`)
+    if (cur == null) continue
+    const max = read(`${d}/pids.max`)
+    return { current: Number(cur), max: max && max !== 'max' ? Number(max) : null }
+  }
+  return null
+}
+
+let lastTaskWarn = 0
+
+function warnTaskBudget(): void {
+  const t = taskUsage()
+  if (!t || !t.max) return
+  if (t.current >= t.max * 0.8 && Date.now() - lastTaskWarn > 60_000) {
+    lastTaskWarn = Date.now()
+    console.warn('[huly] task budget high:', t.current, 'of', t.max, 'processes+threads in this sandbox')
+  }
+}
+
+// ------------------------------------------------------- queue services ---
+
 let queueRestart: Promise<void> | null = null
+let queueRetryAt = 0
 
 /**
  * transactor / workspace build their Kafka client from QUEUE_CONFIG once at
  * start. If Redpanda was down then (or the address changed on the setup
  * page), workspace kept failing with ECONNREFUSED / KafkaJSNumberOfRetriesExceeded
- * forever. Once Redpanda is reachable at the configured address, restart them.
+ * forever. Once Redpanda answers at the configured address, restart them.
+ *
+ * Only services this adapter can provably stop are restarted; a port probe
+ * alone is not trusted (an old transactor on the port made a failed restart
+ * look successful). Failures back off for a minute instead of looping.
  */
 async function ensureQueueServicesCurrent(): Promise<void> {
   if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
@@ -119,76 +287,98 @@ async function ensureQueueServicesCurrent(): Promise<void> {
   const q = runtime.queue
   if (q && q.ok && q.broker === runtime.cfg.redpanda) return
   if (queueRestart) return queueRestart
+  if (Date.now() < queueRetryAt) return
+  const broker = runtime.cfg.redpanda
   queueRestart = (async () => {
-    console.log('[huly] redpanda reachable at', runtime.cfg.redpanda, '; restarting queue services (started with', q, ')')
     const state = readState()
-    const own = new Set(listChildren().map((c) => c.proc.pid))
-    const pids: number[] = []
+    console.log('[huly] redpanda reachable at', broker, '; restarting queue services (started with', q, ')')
     for (const name of QUEUE_SERVICES) {
-      for (const c of listChildren()) if (c.name === name && c.proc.pid) pids.push(c.proc.pid)
-      stopOne(name)
-      const pid = state?.servicePids?.[name]
-      if (pid && pid !== process.pid && !own.has(pid) && isPidAlive(pid)) {
-        try {
-          process.kill(pid, 'SIGTERM')
-        } catch {
-          // ignore
-        }
-        pids.push(pid)
-      }
-    }
-    const deadline = Date.now() + 10_000
-    while (pids.some(isPidAlive) && Date.now() < deadline) await sleep(200)
-    for (const pid of pids.filter(isPidAlive)) {
-      try {
-        process.kill(pid, 'SIGKILL')
-      } catch {
-        // ignore
+      const ok = await stopService(name, state)
+      if (!ok) {
+        const why = `队列服务（${name}）在另一个窗口的沙箱里运行，无法从这里重启；请关闭所有 Huly 窗口后重新打开`
+        console.warn('[huly] cannot restart', name, 'from this adapter (runs in another namespace)')
+        runtime.queue = { broker: q?.broker ?? broker, ok: false, stale: why }
+        queueRetryAt = Date.now() + 60_000
+        await publishStackState()
+        return
       }
     }
     for (const name of QUEUE_SERVICES) startQueueService(name, runtime.cfg, runtime.ports, runtime.minio)
     await waitTransactor(runtime.ports)
-    runtime.queue = { broker: runtime.cfg.redpanda, ok: true }
-    publishStackState({ status: 'ready' })
-    console.log('[huly] queue services restarted against', runtime.cfg.redpanda)
+    runtime.queue = { broker, ok: true }
+    await publishStackState({ status: 'ready' })
+    console.log('[huly] queue services restarted against', broker)
   })()
-    .catch((err) => console.error('[huly] queue service restart failed', err))
+    .catch((err) => {
+      console.error('[huly] queue service restart failed', err)
+      runtime.queue = { broker, ok: false, stale: `队列服务重启失败：${errText(err).split('\n')[0]}` }
+      queueRetryAt = Date.now() + 60_000
+    })
     .finally(() => {
       queueRestart = null
     })
   return queueRestart
 }
 
-let queueWatch: ReturnType<typeof setInterval> | null = null
+// -------------------------------------------------------------- fulltext ---
 
-/** Pages inside the app do not poll /__huly/api/status, so watch Redpanda here. */
-function watchQueue(): void {
-  if (queueWatch) return
-  queueWatch = setInterval(() => {
-    const q = runtime.queue
-    if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
-    if (q && q.ok && q.broker === runtime.cfg.redpanda && runtime.fulltextStarted) return
-    void maybeStartFulltext().catch(() => {})
-  }, 10_000)
-  const t = queueWatch as unknown as { unref?: () => void }
-  t.unref?.()
-}
+let fulltextStarting: Promise<void> | null = null
+let fulltextRetryAt = 0
 
+/**
+ * Start fulltext once both on-site services answer. Guarded so concurrent
+ * status polls (every window, every 2 s) can no longer spawn several
+ * fulltext processes while the first one is still booting; restarts it when
+ * the Redpanda/ES address changed (also from another window). Never waits for
+ * fulltext to finish booting — callers are HTTP handlers.
+ */
 async function maybeStartFulltext(): Promise<void> {
-  runtime.status = await checkExternal(runtime.cfg)
-  if (runtime.stackRole === 'member' || !runtime.stackReady) return
+  await externalStatus()
+  if (runtime.stackRole !== 'owner' || !runtime.stackReady) return
   void ensureQueueServicesCurrent()
-  if (runtime.status.redpanda.ok && runtime.status.elasticsearch.ok && !runtime.fulltextStarted) {
+  if (fulltextStarting) return
+  const want = { redpanda: runtime.cfg.redpanda, elasticsearch: runtime.cfg.elasticsearch }
+  if (runtime.fulltextStarted) {
+    const w = runtime.fulltextWith
+    if (w && (w.redpanda !== want.redpanda || w.elasticsearch !== want.elasticsearch)) {
+      if (!(await stopService('fulltext', readState()))) {
+        // Running in another window's sandbox: starting a second one here
+        // would index twice. Keep it; closing all windows applies the change.
+        if (Date.now() >= fulltextRetryAt) {
+          console.warn('[huly] fulltext runs in another window; new Redpanda/ES addresses apply after all Huly windows are closed')
+          fulltextRetryAt = Date.now() + 60_000
+        }
+        return
+      }
+      console.log('[huly] external addresses changed; fulltext stopped, starting it again')
+      runtime.fulltextStarted = false
+      fulltextRetryAt = 0
+    } else if (!childRunning('fulltext') && !restartPending('fulltext') && !(await serviceListening('fulltext'))) {
+      // Started by an earlier owner and gone since (or never reachable here).
+      runtime.fulltextStarted = false
+    }
+  }
+  if (runtime.fulltextStarted) return
+  if (!(runtime.status.redpanda.ok && runtime.status.elasticsearch.ok)) return
+  if (Date.now() < fulltextRetryAt) return
+  fulltextStarting = (async () => {
     try {
       await startFulltext(runtime.cfg, runtime.ports, runtime.minio)
       runtime.fulltextStarted = true
+      runtime.fulltextWith = want
       console.log('[huly] fulltext started')
-      publishStackState({ status: 'ready', fulltextStarted: true })
+      await publishStackState({ status: 'ready', fulltextStarted: true })
     } catch (err) {
-      console.error('[huly] fulltext failed to start', err)
+      stopOne('fulltext')
+      fulltextRetryAt = Date.now() + 60_000
+      console.error('[huly] fulltext failed to start; retrying in 60s', err)
     }
-  }
+  })().finally(() => {
+    fulltextStarting = null
+  })
 }
+
+// ------------------------------------------------------------ stack state ---
 
 function childPids(): Record<string, number> {
   const out: Record<string, number> = {}
@@ -203,190 +393,336 @@ function applyStackState(state: StackState): void {
   runtime.minio = state.minio
   setPgPort(state.postgres)
   runtime.fulltextStarted = state.fulltextStarted
+  if (state.fulltextWith) runtime.fulltextWith = state.fulltextWith
   if (state.sockets && Object.keys(state.sockets).length > 0) {
     runtime.sockets = state.sockets
   }
   if (state.queue) runtime.queue = state.queue
 }
 
-/** Keep still-alive pids recorded by earlier owners; this process's own children win. */
-function mergedServicePids(prev: Record<string, number> | undefined): Record<string, number> {
+/**
+ * Service pids are only meaningful in the PID namespace that recorded them.
+ * Keep earlier entries only if they were recorded in ours and still are the
+ * same programs; this process's own children win.
+ */
+function mergedServicePids(prev: StackState | null): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const [name, pid] of Object.entries(prev ?? {})) {
-    if (pid !== process.pid && isPidAlive(pid)) out[name] = pid
+  if (prev && prev.pidNs && prev.pidNs === SELF_NS) {
+    for (const [name, pid] of Object.entries(prev.servicePids ?? {})) {
+      if (pid !== process.pid && pidMatches(pid, serviceNeedle(name))) out[name] = pid
+    }
   }
   return { ...out, ...childPids() }
 }
 
-function publishStackState(patch: Partial<Pick<StackState, 'status' | 'fulltextStarted'>> = {}): void {
+async function publishStackState(patch: Partial<Pick<StackState, 'status' | 'fulltextStarted'>> = {}): Promise<void> {
   if (runtime.stackRole !== 'owner') return
-  if (!acquireMutex(3_000)) {
-    console.error('[huly] could not publish stack state (lock busy)')
-    return
-  }
-  try {
+  const r = await withStackLock(() => {
     const prev = readState()
-    const members = prev ? pruneMembers(prev).members : []
-    if (!members.includes(process.pid)) members.push(process.pid)
+    const base = prev ? pruneMembers(prev) : null
+    const peers = { ...(base?.peers ?? {}), [SELF_ID]: selfPeer() }
     writeState({
       version: 1,
       status: patch.status ?? prev?.status ?? 'ready',
       ownerPid: process.pid,
-      members,
+      ownerId: SELF_ID,
+      peers,
+      members: Object.values(peers).map((p) => p.pid),
       ports: runtime.ports,
       minio: runtime.minio,
       postgres: pgPort(),
       fulltextStarted: patch.fulltextStarted ?? runtime.fulltextStarted,
-      servicePids: mergedServicePids(prev?.servicePids),
+      fulltextWith: runtime.fulltextWith ?? prev?.fulltextWith,
+      servicePids: mergedServicePids(prev),
+      pidNs: SELF_NS,
       startedAt: prev?.startedAt ?? new Date().toISOString(),
       sockets: Object.keys(runtime.sockets).length ? runtime.sockets : prev?.sockets,
       queue: runtime.queue ?? prev?.queue
     })
-  } finally {
-    releaseMutex()
-  }
+  })
+  if (!r.ok) console.error('[huly] could not publish stack state (lock busy)')
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
+// ------------------------------------------------------ attach or claim ---
 
 /** Previous (dead-owner) stack state seen when this process claimed the stack. */
 let staleState: StackState | null = null
 
+/**
+ * Attach to a running shared stack, wait for an owner that is (re)starting
+ * it, or claim it. Liveness of other adapters comes from heartbeats, not pids
+ * (pids are per-window PID namespaces on Dopame): two windows can no longer
+ * both decide they are the owner, and members whose owner vanished no longer
+ * wait for each other forever.
+ */
 async function attachOrClaimStack(): Promise<'attach' | 'claim'> {
-  const deadline = Date.now() + 90_000
+  const deadline = Date.now() + 600_000
+  let lastWaitLog = 0
   while (Date.now() < deadline) {
-    if (!acquireMutex(3_000)) {
-      await sleep(200)
-      continue
-    }
-    let waitForOwner = false
-    try {
+    const r = await withStackLock(async (): Promise<'attach' | 'claim' | 'wait'> => {
       let state = readState()
       if (state) state = pruneMembers(state)
-      if (state && (await stackServicesAlive(state))) {
-        if (!state.members.includes(process.pid)) state.members.push(process.pid)
-        if (!isPidAlive(state.ownerPid)) state.ownerPid = process.pid
+      const probe =
+        state && state.status === 'ready'
+          ? await probeCoreServices(state.ports, state.postgres, state.minio.api, state.sockets)
+          : null
+      if (state && probe?.ok) {
+        state.peers = { ...(state.peers ?? {}), [SELF_ID]: selfPeer() }
+        if (!ownerAlive(state)) {
+          state.ownerId = SELF_ID
+          state.ownerPid = process.pid
+        }
+        state.members = Object.values(state.peers).map((p) => p.pid)
         writeState(state)
         applyStackState(state)
         return 'attach'
       }
-      const livePids = state
-        ? [state.ownerPid, ...state.members].filter((pid) => pid !== process.pid && isPidAlive(pid))
-        : []
-      if (livePids.length > 0) {
-        // Another adapter already owns or is starting the stack. Do not init another pgdata.
-        waitForOwner = true
-      } else {
-        if (state) {
-          const probe = await probeCoreServices(state.ports, state.postgres, state.minio.api, state.sockets)
-          console.log('[huly] previous stack not attachable; status', state.status, 'missing', probe.missing)
+      if (state && state.ownerId && state.ownerId !== SELF_ID && ownerAlive(state)) {
+        // Another window owns the stack and is starting (or repairing) it.
+        if (Date.now() - lastWaitLog > 30_000) {
+          lastWaitLog = Date.now()
+          console.log(
+            '[huly] waiting for the owner adapter to finish starting the stack; other live adapters',
+            otherLivePeers(state).length
+          )
         }
-        staleState = state
-        writeState({
-          version: 1,
-          status: 'starting',
-          ownerPid: process.pid,
-          members: [process.pid],
-          ports: runtime.ports,
-          minio: runtime.minio,
-          postgres: 0,
-          fulltextStarted: false,
-          servicePids: {},
-          startedAt: new Date().toISOString()
-        })
-        return 'claim'
+        return 'wait'
       }
-    } finally {
-      releaseMutex()
-    }
-    if (waitForOwner) await sleep(300)
+      if (state) {
+        console.log('[huly] previous stack not attachable; status', state.status, 'missing', probe?.missing ?? 'not probed')
+      }
+      staleState = state
+      writeState({
+        version: 1,
+        status: 'starting',
+        ownerPid: process.pid,
+        ownerId: SELF_ID,
+        peers: { ...(state?.peers ?? {}), [SELF_ID]: selfPeer() },
+        members: [process.pid],
+        ports: runtime.ports,
+        minio: runtime.minio,
+        postgres: 0,
+        fulltextStarted: false,
+        servicePids: {},
+        pidNs: SELF_NS,
+        startedAt: new Date().toISOString()
+      })
+      return 'claim'
+    }, 8_000)
+    if (r.ok && r.value !== 'wait') return r.value
+    await sleep(r.ok ? 1_000 : 300)
   }
-  throw new Error('timed out waiting to attach to or claim the Huly stack')
+  throw new Error('timed out waiting for another Huly window to finish starting the bundled services')
 }
 
-function abandonClaim(): void {
-  if (!acquireMutex(3_000)) return
-  try {
+async function abandonClaim(): Promise<void> {
+  await withStackLock(() => {
     const state = readState()
-    if (state && state.ownerPid === process.pid && state.status === 'starting') {
-      removeState()
+    if (state && state.ownerId === SELF_ID && state.status === 'starting') removeState()
+  }, 3_000)
+}
+
+// ------------------------------------------------- heartbeat & watchdog ---
+
+let watchTimer: ReturnType<typeof setInterval> | null = null
+let tickBusy = false
+let lastCfgMtime = 0
+let stackMisses = 0
+let retryAt = 0
+let retryDelay = 30_000
+
+async function heartbeat(): Promise<void> {
+  await withStackLock(() => {
+    const raw = readState()
+    if (!raw) return
+    const state = pruneMembers(raw)
+    state.peers = { ...(state.peers ?? {}), [SELF_ID]: selfPeer() }
+    if (runtime.stackRole === 'owner' && state.ownerId !== SELF_ID) {
+      if (!ownerAlive(state)) {
+        state.ownerId = SELF_ID
+        state.ownerPid = process.pid
+      } else {
+        console.warn('[huly] another adapter took over the stack; continuing as member')
+        runtime.stackRole = 'member'
+      }
+    } else if (runtime.stackRole === 'member' && runtime.stackReady && state.status === 'ready' && !ownerAlive(state)) {
+      // The owner window closed. Take over the owner duties (queue restarts,
+      // fulltext, health watch) so the remaining windows keep working.
+      console.log('[huly] owner adapter is gone; this adapter takes over as owner')
+      state.ownerId = SELF_ID
+      state.ownerPid = process.pid
+      runtime.stackRole = 'owner'
     }
-  } finally {
-    releaseMutex()
+    state.members = Object.values(state.peers).map((p) => p.pid)
+    writeState(state)
+  }, 3_000)
+}
+
+/** Pick up Redpanda/ES addresses saved from another window's setup page. */
+function reloadConfigIfChanged(): void {
+  const m = configMtime()
+  if (!m || m === lastCfgMtime) return
+  lastCfgMtime = m
+  try {
+    const next = loadConfig()
+    if (next.redpanda !== runtime.cfg.redpanda || next.elasticsearch !== runtime.cfg.elasticsearch) {
+      console.log('[huly] config.json changed: redpanda', next.redpanda, 'elasticsearch', next.elasticsearch)
+    }
+    runtime.cfg = next
+  } catch (err) {
+    console.error('[huly] could not reload config.json', errText(err))
   }
 }
+
+/**
+ * Self-healing for every adapter:
+ *  - owner: (re)start fulltext / queue services when the on-site services
+ *    become reachable or their addresses change;
+ *  - any attached adapter: if the shared stack stays unreachable (e.g. the
+ *    owner window was closed and acdes ended its sandbox with all services)
+ *    and this adapter is not itself running the database, claim and start a
+ *    fresh stack;
+ *  - not started (error): retry with backoff instead of staying broken until
+ *    the window is reopened.
+ */
+async function tick(): Promise<void> {
+  if (tickBusy) return
+  tickBusy = true
+  try {
+    await heartbeat()
+    warnTaskBudget()
+    reloadConfigIfChanged()
+    if (runtime.stackRole === 'owner' && runtime.stackReady) await maybeStartFulltext()
+    if (runtime.stackRole !== 'none' && runtime.stackReady) {
+      const bundled = await refreshBundledStatus(true)
+      if (bundled.ready) {
+        stackMisses = 0
+      } else if (!childRunning('postgres') && !restartPending('postgres')) {
+        stackMisses++
+        console.warn('[huly] shared stack unreachable (', bundled.missing.join(','), ') check', stackMisses)
+        if (stackMisses >= 3) {
+          stackMisses = 0
+          restartStack('shared stack unreachable')
+        }
+      }
+    } else if (runtime.stackRole === 'none' && runtime.stackError && Date.now() >= retryAt) {
+      restartStack('retry after error')
+    }
+  } catch (err) {
+    console.error('[huly] watchdog tick failed', err)
+  } finally {
+    tickBusy = false
+  }
+}
+
+function restartStack(why: string): void {
+  console.log('[huly] (re)starting stack:', why)
+  runtime.stackRole = 'none'
+  runtime.stackReady = false
+  runtime.stackError = null
+  bundledCache = null
+  runtime.ready = startStack().catch((err) => {
+    console.error('[huly] failed to start stack', errText(err))
+  })
+}
+
+function startWatch(): void {
+  if (watchTimer) return
+  watchTimer = setInterval(() => void tick(), HEARTBEAT_MS)
+}
+
+// ------------------------------------------------------------ startStack ---
 
 export async function startStack(): Promise<void> {
-  mkdirSync(dataDir(), { recursive: true })
-  runtime.cfg = loadConfig()
-  const decision = await attachOrClaimStack()
-  if (decision === 'attach') {
-    const attached = readState()
-    runtime.stackRole = attached && attached.ownerPid === process.pid ? 'owner' : 'member'
-    console.log(
-      '[huly] attaching to existing stack',
-      'role',
-      runtime.stackRole,
-      'postgres',
-      pgPort(),
-      'ports',
-      runtime.ports,
-      'minio',
-      runtime.minio
-    )
-    runtime.fulltextStarted =
-      runtime.fulltextStarted && (await tcpOpen('127.0.0.1', runtime.ports.fulltext))
-    if (!runtime.sockets || !Object.keys(runtime.sockets).length) {
-      runtime.sockets = attached?.sockets ?? currentSocketMap()
-    }
-    if (runtime.stackRole === 'owner') {
-      try {
-        runtime.sockets = await ensureUnixBridges(runtime.ports, pgPort(), runtime.minio)
-        publishStackState({ status: 'ready' })
-      } catch (err) {
-        console.error('[huly] unix bridges on attach', err)
-      }
-    }
-    runtime.stackReady = true
-    runtime.stackError = null
-    runtime.status = await checkExternal(runtime.cfg)
-    watchQueue()
-    return
-  }
-
-  runtime.stackRole = 'owner'
-  runtime.stackError = null
+  let claimed = false
   try {
+    mkdirSync(dataDir(), { recursive: true })
+    runtime.cfg = loadConfig()
+    lastCfgMtime = configMtime()
+    startWatch()
+    const decision = await attachOrClaimStack()
+    if (decision === 'attach') {
+      const attached = readState()
+      runtime.stackRole = attached && attached.ownerId === SELF_ID ? 'owner' : 'member'
+      console.log(
+        '[huly] attaching to existing stack',
+        'role',
+        runtime.stackRole,
+        'adapter',
+        SELF_ID,
+        'postgres port',
+        pgPort(),
+        'ports',
+        runtime.ports,
+        'minio',
+        runtime.minio
+      )
+      if (!runtime.fulltextWith && runtime.fulltextStarted) {
+        runtime.fulltextWith = { redpanda: runtime.cfg.redpanda, elasticsearch: runtime.cfg.elasticsearch }
+      }
+      if (!runtime.sockets || !Object.keys(runtime.sockets).length) {
+        runtime.sockets = attached?.sockets ?? currentSocketMap()
+      }
+      if (runtime.stackRole === 'owner') {
+        try {
+          runtime.sockets = await ensureUnixBridges(runtime.ports, pgPort(), runtime.minio)
+          await publishStackState({ status: 'ready' })
+        } catch (err) {
+          console.error('[huly] unix bridges on attach', err)
+        }
+      }
+      runtime.stackReady = true
+      runtime.stackError = null
+      retryDelay = 30_000
+      await externalStatus(true)
+      void maybeStartFulltext()
+      return
+    }
+
+    claimed = true
+    runtime.stackRole = 'owner'
+    runtime.stackError = null
+    if (listChildren().length > 0) {
+      // Re-claim after our own stack broke: never run two sets of services.
+      stopAll('SIGTERM')
+      for (let i = 0; i < 50 && listChildren().length > 0; i++) await sleep(200)
+      stopAll('SIGKILL')
+    }
     await allocatePorts()
     const databasePort = await freePort()
     console.log('[huly] data dir', dataDir())
-    console.log('[huly] stack role owner pid', process.pid)
+    console.log('[huly] stack role owner adapter', SELF_ID, 'pid', process.pid, 'pidns', SELF_NS)
     console.log('[huly] ports', runtime.ports, 'minio', runtime.minio, 'postgres', databasePort)
     const reaped = await reapStaleStack(staleState)
     staleState = null
     if (reaped.reusePostgresPort) {
       setPgPort(reaped.reusePostgresPort)
     } else {
-      initAndStartPostgres(databasePort)
+      await initAndStartPostgres(databasePort)
     }
     await waitPostgres()
     await startMinio(runtime.cfg, runtime.minio)
-    runtime.status = await checkExternal(runtime.cfg)
-    runtime.queue = { broker: runtime.cfg.redpanda, ok: runtime.status.redpanda.ok }
+    const status = await externalStatus(true)
+    runtime.queue = { broker: runtime.cfg.redpanda, ok: status.redpanda.ok }
+    runtime.fulltextStarted = false
+    runtime.fulltextWith = null
     await startCoreServices(runtime.cfg, runtime.ports, runtime.minio)
-    runtime.sockets = await ensureUnixBridges(runtime.ports, pgPort(), runtime.minio)
+    runtime.sockets = await ensureUnixBridges(runtime.ports, pgPort(), runtime.minio, { force: true })
     runtime.stackReady = true
     runtime.stackError = null
-    await maybeStartFulltext()
-    publishStackState({ status: 'ready' })
-    watchQueue()
+    retryDelay = 30_000
+    await publishStackState({ status: 'ready' })
+    void maybeStartFulltext()
   } catch (err) {
-    abandonClaim()
+    if (claimed) {
+      stopAll('SIGTERM')
+      await abandonClaim()
+    }
     runtime.stackRole = 'none'
     runtime.stackReady = false
-    runtime.stackError = err instanceof Error ? err.message : String(err)
+    runtime.stackError = errText(err)
+    retryAt = Date.now() + retryDelay
+    retryDelay = Math.min(retryDelay * 2, 300_000)
     console.error('[huly] bundled stack failed to start', runtime.stackError)
     throw err
   }
@@ -400,18 +736,49 @@ export type BundledStatus = {
   missing: string[]
 }
 
+let bundledCache: { key: string; at: number; value: BundledStatus } | null = null
+let bundledInflight: { key: string; promise: Promise<BundledStatus> } | null = null
+
+function bundledKey(): string {
+  return JSON.stringify([runtime.ports, pgPort(), runtime.minio.api, runtime.sockets, runtime.stackError])
+}
+
 /**
  * Live readiness of required bundled services, probed with unhooked
- * python3 TCP in this process's netns, using the current port map from
- * stack-state.json when the on-disk stack is marked ready.
+ * python3 in this process's netns / via the shared sockets, using the current
+ * port map from stack-state.json when the on-disk stack is marked ready.
+ *
+ * Cached (2 s when ready, 1 s otherwise) and shared between concurrent
+ * callers: it runs on every proxied request, and used to cost 9 synchronous
+ * python3 spawns each time, freezing all traffic of the window.
  *
  * On-site Redpanda / Elasticsearch are not part of this check.
  */
-export async function refreshBundledStatus(): Promise<BundledStatus> {
-  const state = readState()
-  if (state?.status === 'ready' && state.postgres && state.ports?.front && state.minio?.api) {
-    applyStackState(state)
+export async function refreshBundledStatus(force = false): Promise<BundledStatus> {
+  if (runtime.stackRole !== 'owner') {
+    const state = readState()
+    if (state?.status === 'ready' && state.postgres && state.ports?.front && state.minio?.api) {
+      applyStackState(state)
+    }
   }
+  const key = bundledKey()
+  if (!force && bundledCache && bundledCache.key === key) {
+    const ttl = bundledCache.value.ready ? 2_000 : 1_000
+    if (Date.now() - bundledCache.at < ttl) return bundledCache.value
+  }
+  if (bundledInflight && bundledInflight.key === key) return bundledInflight.promise
+  const promise = computeBundledStatus()
+  bundledInflight = { key, promise }
+  try {
+    const value = await promise
+    bundledCache = { key, at: Date.now(), value }
+    return value
+  } finally {
+    if (bundledInflight?.promise === promise) bundledInflight = null
+  }
+}
+
+async function computeBundledStatus(): Promise<BundledStatus> {
   const ports = runtime.ports
   const postgres = pgPort()
   const minioApi = runtime.minio.api
@@ -425,12 +792,8 @@ export async function refreshBundledStatus(): Promise<BundledStatus> {
       missing: ['ports']
     }
   }
-  const sockets = (state && state.sockets) || runtime.sockets
-  if (sockets && Object.keys(sockets).length) runtime.sockets = sockets
-  const result = await probeCoreServices(ports, postgres, minioApi, sockets)
+  const result = await probeCoreServices(ports, postgres, minioApi, runtime.sockets)
   if (result.ok) {
-    runtime.stackReady = true
-    runtime.stackError = null
     return {
       ready: true,
       starting: false,
@@ -451,18 +814,31 @@ export async function refreshBundledStatus(): Promise<BundledStatus> {
 
 export async function refreshExternal(): Promise<ExternalStatus> {
   await maybeStartFulltext()
-  return runtime.status
+  return externalStatus()
 }
 
-export async function updateExternalConfig(input: { redpanda?: string; elasticsearch?: string }): Promise<AppConfig> {
-  if (input.redpanda) runtime.cfg.redpanda = input.redpanda.trim()
-  if (input.elasticsearch) runtime.cfg.elasticsearch = input.elasticsearch.trim()
-  saveConfig(runtime.cfg)
-  if (runtime.stackRole !== 'member' && runtime.fulltextStarted) {
-    stopFulltext()
-    runtime.fulltextStarted = false
-    await new Promise((r) => setTimeout(r, 500))
+/**
+ * Validate before saving: an invalid address used to be written to
+ * config.json first and then throw from every status check, which left the
+ * app unopenable until config.json was edited by hand.
+ */
+export async function updateExternalConfig(input: { redpanda?: unknown; elasticsearch?: unknown }): Promise<AppConfig> {
+  const next = { ...runtime.cfg }
+  if (typeof input.redpanda === 'string' && input.redpanda.trim()) {
+    parseRedpanda(input.redpanda)
+    next.redpanda = input.redpanda.trim()
   }
+  if (typeof input.elasticsearch === 'string' && input.elasticsearch.trim()) {
+    parseElasticsearch(input.elasticsearch)
+    next.elasticsearch = input.elasticsearch.trim().replace(/\/$/, '')
+  }
+  runtime.cfg = next
+  saveConfig(next)
+  lastCfgMtime = configMtime()
+  if (runtime.queue?.stale) runtime.queue = { broker: runtime.queue.broker, ok: runtime.queue.ok }
+  queueRetryAt = 0
+  fulltextRetryAt = 0
+  await externalStatus(true)
   await maybeStartFulltext()
   return runtime.cfg
 }
@@ -472,7 +848,8 @@ async function wantsSetup(url: URL, bundled: BundledStatus): Promise<boolean> {
   // Unreachable on-site Redpanda/ES must not be classified as 随包服务尚未就绪.
   if (!bundled.ready) return true
   if (url.searchParams.get('huly_enter') === '1') return false
-  return !(runtime.status.redpanda.ok && runtime.status.elasticsearch.ok)
+  const status = await externalStatus()
+  return !(status.redpanda.ok && status.elasticsearch.ok)
 }
 
 function htmlHeaders(): HeadersInit {
@@ -580,9 +957,8 @@ async function maybeInjectFrontHtml(req: Request, res: Response): Promise<Respon
   if (!ct.includes('text/html')) return res
   const buf = decodeProxiedBody(res, Buffer.from(await res.arrayBuffer()))
   const raw = new TextDecoder().decode(buf)
-  const banner = !(runtime.status.redpanda.ok && runtime.status.elasticsearch.ok)
-    ? bannerSnippet(runtime.status)
-    : ''
+  const status = await externalStatus()
+  const banner = !(status.redpanda.ok && status.elasticsearch.ok) ? bannerSnippet(status) : ''
   const html = prepareFrontHtml(raw, banner)
   const headers = new Headers(res.headers)
   headers.delete('content-length')
@@ -614,7 +990,10 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
           bundled,
           external: status,
           fulltextStarted: runtime.fulltextStarted,
-          sockets: runtime.sockets
+          queue: runtime.queue,
+          tasks: taskUsage(),
+          sockets: runtime.sockets,
+          adapter: { id: SELF_ID, pid: process.pid, pidNs: SELF_NS }
         }
         return Response.json(payload)
       }
@@ -644,10 +1023,10 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
         })
       }
       if (url.pathname === '/__huly/api/config' && req.method === 'POST') {
-        const body = (await req.json()) as { redpanda?: string; elasticsearch?: string }
         try {
-          const cfg = await updateExternalConfig(body)
-          const [bundled, status] = await Promise.all([refreshBundledStatus(), Promise.resolve(runtime.status)])
+          const body = (await req.json()) as { redpanda?: unknown; elasticsearch?: unknown }
+          const cfg = await updateExternalConfig(body && typeof body === 'object' ? body : {})
+          const [bundled, status] = await Promise.all([refreshBundledStatus(true), externalStatus()])
           return Response.json({
             ok: true,
             config: { redpanda: cfg.redpanda, elasticsearch: cfg.elasticsearch },
@@ -729,44 +1108,62 @@ export function createFetch(serverRef: { current: ReturnType<typeof Bun.serve> |
   }
 }
 
+
 export function shutdown(): void {
+  if (watchTimer) clearInterval(watchTimer)
+  watchTimer = null
+  setShuttingDown()
   resignFromStack()
 }
 
+/**
+ * Leave the shared stack. Runs from a signal handler, so it is synchronous.
+ * The stack (state + services) is kept whenever another adapter is alive or
+ * the stack is ready, so the next window can attach instead of restarting
+ * PostgreSQL; only a half-started stack of ours is torn down.
+ */
 function resignFromStack(): void {
-  const isMember = runtime.stackRole === 'member' && listChildren().length === 0
   const got = acquireMutex(3_000)
-  let stopShared = !isMember
+  if (!got) {
+    // Never read-modify-write the shared state without the lock. Our heartbeat
+    // simply expires and the other adapters prune us within PEER_TTL_MS.
+    console.error('[huly] could not take the stack lock on shutdown; leaving shared state untouched')
+    return
+  }
+  let stopShared = false
   let inherited: Record<string, number> = {}
   try {
     const raw = readState()
-    const state = raw ? pruneMembers(raw) : null
-    if (state) {
-      state.members = state.members.filter((pid) => pid !== process.pid)
-      if (state.members.length > 0) {
-        stopShared = false
+    if (!raw) {
+      stopShared = listChildren().length > 0
+    } else {
+      const state = pruneMembers(raw)
+      const peers = { ...(state.peers ?? {}) }
+      delete peers[SELF_ID]
+      state.peers = peers
+      state.members = Object.values(peers).map((p) => p.pid)
+      if (state.ownerId === SELF_ID) {
+        state.ownerId = undefined
+        state.ownerPid = 0
+      }
+      const others = otherLivePeers(state)
+      if (others.length > 0) {
         writeState(state)
-        console.log(
-          '[huly] stack still in use by',
-          state.members,
-          '; leaving shared services running'
-        )
-      } else if (state.status === 'ready' && Object.keys(state.servicePids || {}).length > 0) {
+        console.log('[huly] stack still in use by', others.length, 'other adapter(s); leaving shared services running')
+      } else if (state.status === 'ready') {
         // Official acdes restarts this adapter on page reload. Keep the
-        // bundled stack and port map in the sandbox netns so the next
-        // process can attach instead of reallocating ports and hiding
-        // enter-app behind a stale "尚未就绪" setup page.
-        writeState({ ...state, members: [], ownerPid: 0 })
-        stopShared = false
+        // bundled stack and port map so the next process can attach instead
+        // of reallocating ports and restarting PostgreSQL.
+        writeState(state)
         console.log('[huly] last adapter leaving; bundled services kept for reattach')
       } else {
-        inherited = state.servicePids || {}
+        if (state.pidNs && state.pidNs === SELF_NS) inherited = state.servicePids || {}
         removeState()
         stopShared = true
       }
     }
   } finally {
-    if (got) releaseMutex()
+    releaseMutex()
   }
 
   if (!stopShared) return
@@ -775,12 +1172,6 @@ function resignFromStack(): void {
     return
   }
   for (const [name, pid] of Object.entries(inherited)) {
-    if (!isPidAlive(pid)) continue
-    console.log('[huly] stopping', name, 'pid', pid)
-    try {
-      process.kill(pid, 'SIGTERM')
-    } catch {
-      // ignore
-    }
+    if (signalIfMatches(pid, serviceNeedle(name), 'SIGTERM')) console.log('[huly] stopping', name, 'pid', pid)
   }
 }

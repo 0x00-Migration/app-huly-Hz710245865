@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { tcpProbeAsync } from './probe.ts'
 
 // Ports we must never hand to bundled services (shared machine / site-installed).
 const RESERVED = new Set([
@@ -19,7 +20,7 @@ const RESERVED = new Set([
  *
  * A short-lived python3 process is not hooked, inherits the sandbox netns,
  * and talks to the same 127.0.0.1 that PostgreSQL, MinIO, and `node -r`
- * child services bind. freePort(), waitTcp() and tcpProbe() must all use
+ * child services bind. freePort() and waitTcp() (via probe.ts) must all use
  * this path so a port allocated in the sandbox is the one we wait on.
  */
 function pythonTcp(code: string, args: string[] = []): ReturnType<typeof spawnSync> {
@@ -60,50 +61,6 @@ export function freePort(): Promise<number> {
   return Promise.reject(new Error('could not allocate a local TCP port'))
 }
 
-/** One unhooked connect attempt. Does not use bun/node net.connect. */
-export function tcpProbe(host: string, port: number, timeoutSec = 2): { ok: boolean; error: string } {
-  assertHostPort(host, port)
-  const r = pythonTcp(
-    [
-      'import socket,sys',
-      'host,port,to=sys.argv[1],int(sys.argv[2]),float(sys.argv[3])',
-      's=socket.socket(); s.settimeout(to)',
-      'try:',
-      '    s.connect((host,port)); s.close()',
-      'except Exception as e:',
-      '    sys.stderr.write(str(e)); sys.exit(1)',
-    ].join('\n'),
-    [host, String(port), String(timeoutSec)]
-  )
-  if (r.status === 0) return { ok: true, error: '' }
-  const err = (r.stderr || r.stdout || `probe status ${r.status}`).trim()
-  return { ok: false, error: err }
-}
-
-/** One unhooked connect to an AF_UNIX socket. Shared across netns. */
-export function unixProbe(path: string, timeoutSec = 2): { ok: boolean; error: string } {
-  if (!path || path.includes('\0') || path.length > 200) {
-    throw new Error('invalid unix socket path')
-  }
-  const r = pythonTcp(
-    [
-      'import socket,sys,os',
-      'path,to=sys.argv[1],float(sys.argv[2])',
-      'if not os.path.exists(path):',
-      '    sys.stderr.write("no such socket"); sys.exit(1)',
-      's=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(to)',
-      'try:',
-      '    s.connect(path); s.close()',
-      'except Exception as e:',
-      '    sys.stderr.write(str(e)); sys.exit(1)',
-    ].join('\n'),
-    [path, String(timeoutSec)]
-  )
-  if (r.status === 0) return { ok: true, error: '' }
-  const err = (r.stderr || r.stdout || `probe status ${r.status}`).trim()
-  return { ok: false, error: err }
-}
-
 export type WaitTcpOptions = {
   /** Human-readable service name for errors (e.g. "minio"). */
   label?: string
@@ -123,13 +80,16 @@ export async function waitTcp(
   const start = Date.now()
   const label = opts.label || `${host}:${port}`
   let last = ''
+  assertHostPort(host, port)
   while (Date.now() - start < timeoutMs) {
     const died = opts.running?.()
     if (died) throw died
-    const probe = tcpProbe(host, port, 2)
+    // Async probe: a sync spawn here froze the event loop (all page traffic)
+    // for the whole startup of slow services.
+    const probe = await tcpProbeAsync(host, port, 2)
     if (probe.ok) return
     last = probe.error
-    await new Promise((r) => setTimeout(r, 200))
+    await new Promise((r) => setTimeout(r, 300))
   }
   throw new Error(
     `timed out waiting for ${label} at ${host}:${port} after ${timeoutMs}ms: ${last || 'no listener'}`

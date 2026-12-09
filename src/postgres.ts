@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { dataDir, projectDir, socketsDir, vendorDir } from './paths.ts'
 import { startProcess } from './proc.ts'
 
@@ -27,6 +27,30 @@ export function pgDataDir(): string {
 
 export function pgSocketDir(): string {
   return socketsDir()
+}
+
+/**
+ * Second socket directory inside the app data dir. Unlike ACDE_APP_SOCKETS
+ * (per run) and 127.0.0.1 (per netns), this path is visible from every window's
+ * sandbox, so another adapter can tell whether a PostgreSQL on our pgdata is
+ * still alive — and talk to it — even when it runs in a different namespace.
+ * Empty when the path would be too long for an AF_UNIX address.
+ */
+export function pgSharedSocketDir(): string {
+  const dir = join(dataDir(), 'pgsock')
+  return dir.length + '/.s.PGSQL.65535'.length < 100 ? dir : ''
+}
+
+function socketDirList(sock: string): string {
+  const shared = pgSharedSocketDir()
+  if (!shared) return sock
+  mkdirSync(shared, { recursive: true })
+  try {
+    chmodSync(shared, 0o700)
+  } catch {
+    // ignore
+  }
+  return `${sock},${shared}`
 }
 
 export function pgUrl(): string {
@@ -90,7 +114,7 @@ export function postgresLibEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Pr
 function writeRuntimeConf(data: string, sock: string, port: number): void {
   const extra = [
     "listen_addresses = '127.0.0.1'",
-    `unix_socket_directories = '${sock}'`,
+    `unix_socket_directories = '${socketDirList(sock)}'`,
     'unix_socket_permissions = 0770',
     `port = ${port}`,
     'shared_buffers = 128MB',
@@ -136,7 +160,30 @@ function prepareDataDir(data: string): void {
   }
 }
 
-export function initAndStartPostgres(port: number): void {
+function runAsync(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; out: string; error?: Error }> {
+  return new Promise((resolve) => {
+    let out = ''
+    let proc: ReturnType<typeof spawn>
+    try {
+      proc = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      resolve({ status: null, out: '', error: err as Error })
+      return
+    }
+    proc.stdout?.on('data', (c: Buffer) => (out += c.toString('utf8')))
+    proc.stderr?.on('data', (c: Buffer) => (out += c.toString('utf8')))
+    proc.once('error', (err) => resolve({ status: null, out, error: err }))
+    proc.once('close', (code) => resolve({ status: code, out }))
+  })
+}
+
+/**
+ * initdb runs asynchronously: on a slow first start it can take a long time,
+ * and a blocked event loop stops this adapter's heartbeat — another window
+ * would then think the owner is dead and touch the half-initialised pgdata.
+ * (When PG_VERSION exists, everything up to startProcess runs synchronously.)
+ */
+export async function initAndStartPostgres(port: number): Promise<void> {
   listenPort = port
   const data = pgDataDir()
   const sock = pgSocketDir()
@@ -162,7 +209,7 @@ export function initAndStartPostgres(port: number): void {
     } catch {
       // ignore
     }
-    const r = spawnSync(
+    const r = await runAsync(
       postgresBin('initdb'),
       [
         '--pgdata', data,
@@ -173,21 +220,21 @@ export function initAndStartPostgres(port: number): void {
         '--auth-host', 'trust',
         '--pwfile', pwfile
       ],
-      { env, encoding: 'utf8' }
+      env
     )
     if (r.error) {
       throw new Error(`initdb failed: ${r.error.message}`)
     }
     if (r.status !== 0) {
-      throw new Error(`initdb failed: ${r.stderr || r.stdout}`)
+      throw new Error(`initdb failed: ${r.out}`)
     }
   }
   writeRuntimeConf(data, sock, port)
   startProcess(
     'postgres',
     postgresBin('postgres'),
-    ['-D', data, '-k', sock, '-p', String(port), '-h', '127.0.0.1'],
-    { env, logName: 'postgres' }
+    ['-D', data, '-k', socketDirList(sock), '-p', String(port), '-h', '127.0.0.1'],
+    { env, logName: 'postgres', supervise: true }
   )
 }
 

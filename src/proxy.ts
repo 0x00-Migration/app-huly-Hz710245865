@@ -200,11 +200,44 @@ export async function attachWsProxy(server: Server, req: Request, target: RouteT
   return server.upgrade(req, { data })
 }
 
+/**
+ * Close codes a WebSocket endpoint may send. 1005/1006/1015 are reserved for
+ * "no status" / "abnormal" / "TLS" and must never be sent; passing the
+ * upstream's 1006 straight to ws.close() threw (swallowed), leaving the page's
+ * socket half-open instead of letting Huly reconnect.
+ */
+export function safeCloseCode(code: number | undefined): number {
+  if (typeof code !== 'number' || !Number.isInteger(code)) return 1011
+  if (code === 1000 || (code >= 1001 && code <= 1003) || (code >= 1007 && code <= 1014)) return code
+  if (code >= 3000 && code <= 4999) return code
+  return 1011
+}
+
+function safeReason(reason: string | undefined): string {
+  const r = String(reason ?? '')
+  // Close reason is limited to 123 bytes.
+  return Buffer.byteLength(r) <= 123 ? r : Buffer.from(r).subarray(0, 120).toString('utf8')
+}
+
+function forceClose(ws: { close: (code?: number, reason?: string) => void; terminate?: () => void }, code: number, reason: string): void {
+  try {
+    ws.close(safeCloseCode(code), safeReason(reason))
+  } catch {
+    try {
+      ws.terminate?.()
+    } catch {
+      // ignore
+    }
+  }
+}
+
 type WsBox = {
   data: WsData
   send: (d: string | ArrayBuffer | Uint8Array) => void
   close: (code?: number, reason?: string) => void
+  terminate?: () => void
   _peer?: WebSocket
+  _closed?: boolean
   _buf?: Array<string | ArrayBuffer | Uint8Array>
 }
 
@@ -233,34 +266,40 @@ export function wsHandlers() {
         }
       })
       peer.addEventListener('close', (ev) => {
-        try {
-          ws.close(ev.code, ev.reason)
-        } catch {
-          // ignore
-        }
+        if (ws._closed) return
+        forceClose(ws, ev.code, ev.reason)
       })
       peer.addEventListener('error', () => {
-        try {
-          ws.close(1011, 'upstream error')
-        } catch {
-          // ignore
-        }
+        if (ws._closed) return
+        forceClose(ws, 1011, 'upstream error')
       })
     },
     message(ws: WsBox, message: string | ArrayBuffer | Uint8Array) {
       const peer = ws._peer
-      if (!peer || peer.readyState !== WebSocket.OPEN) {
+      if (!peer || peer.readyState === WebSocket.CONNECTING) {
         ws._buf = ws._buf ?? []
         ws._buf.push(message)
         return
       }
-      peer.send(message)
-    },
-    close(ws: WsBox, _code: number, _reason: string) {
+      if (peer.readyState !== WebSocket.OPEN) return
       try {
-        ws._peer?.close()
+        peer.send(message)
       } catch {
-        // ignore
+        forceClose(ws, 1011, 'upstream send failed')
+      }
+    },
+    close(ws: WsBox, code: number, reason: string) {
+      ws._closed = true
+      ws._buf = []
+      try {
+        // WebSocket (client API) close() accepts only 1000 or 3000–4999.
+        ws._peer?.close(code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, safeReason(reason))
+      } catch {
+        try {
+          ws._peer?.close()
+        } catch {
+          // ignore
+        }
       }
     }
   }

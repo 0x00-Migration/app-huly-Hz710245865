@@ -132,7 +132,7 @@ function startNodeService(
   if (!existsSync(bundle)) throw new Error(`missing ${bundle}`)
   const preload = preloadFile()
   const args = ['--require', preload, ...extraArgs, bundle]
-  startProcess(name, nodeBin(), args, { env, logName: name })
+  startProcess(name, nodeBin(), args, { env, logName: name, supervise: true })
 }
 
 
@@ -196,7 +196,8 @@ export function startHulykvs(cfg: AppConfig, port: number): void {
         HULY_BIND_HOST: '127.0.0.1',
         HULY_BIND_PORT: String(port)
       },
-      logName: 'hulykvs'
+      logName: 'hulykvs',
+      supervise: true
     }
   )
 }
@@ -229,9 +230,19 @@ export function startQueueService(
   })
 }
 
-/** Wait until the transactor listens again after a queue-service restart. */
+/**
+ * Wait until the restarted transactor listens, then make sure the processes
+ * listening are really OUR new children: if an old transactor (e.g. started
+ * by a previous owner) still held the port, the new one dies with EADDRINUSE
+ * while the port probe happily succeeds against the old one.
+ */
 export async function waitTransactor(ports: ServicePorts): Promise<void> {
   await waitServices(ports, ['transactor'], CORE_LISTEN_MS)
+  await new Promise((r) => setTimeout(r, 2_000))
+  for (const name of QUEUE_SERVICES) {
+    const died = childExitError(name)
+    if (died) throw died
+  }
 }
 
 export async function startCoreServices(

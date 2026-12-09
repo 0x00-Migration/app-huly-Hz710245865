@@ -13,7 +13,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Match local/.acde-sdk (1.2.3). Archive also mentions 1.2.3-ces.7 for PR#1.
+  # Organisers ask everyone to build with the stable 1.2.3 (later versions are
+  # beta). backend.localPorts is honoured only by acdev >= 1.2.3-ces.8; the
+  # step below reports whether this build kept it.
   ACDEV_VERSION: 1.2.3
 
 jobs:
@@ -55,6 +57,12 @@ jobs:
           test -f "$root/scripts/tcp-unix-bridge.py"
           file "$root/vendor/hulykvs/hulykvs" | grep -q 'x86-64'
           echo "package vendor check ok"
+          # Report (do not fail) whether backend.localPorts survived the build.
+          if grep -rl --include='*.json' '"localPorts"' .acde | head -1 | grep -q .; then
+            grep -rh --include='*.json' -A3 '"localPorts"' .acde | head -5
+          else
+            echo "::warning::backend.localPorts is not in the built package (this acdev drops it; needs >= 1.2.3-ces.8)"
+          fi
           du -sh .acde
       # upload-artifact rejects paths with ":" (NTFS-safe rules). Huly vendor
       # ships card:types:... init-script names, so ship one archive instead.

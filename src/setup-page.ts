@@ -77,6 +77,7 @@ export function setupPageHtml(
       <input id="elasticsearch" name="elasticsearch" value="${escapeAttr(cfg.elasticsearch)}" autocomplete="off" />
       <button type="submit" id="save-btn" tabindex="0">保存并重新检查</button>
       <span id="enter-slot">${enterSlotHtml(stackReady, stackError, externalReady)}</span>
+      <p class="note">在 Dopame OS 上，应用经平台转发只能访问本机的 <code>127.0.0.1:9092</code> 和 <code>127.0.0.1:9200</code>（<code>acde.config.jsonc</code> 里的 <code>backend.localPorts</code>）。换成其他端口，要同时改 <code>localPorts</code> 并重新打包。</p>
       <p class="note">改了地址后，队列相关服务会按新地址重连。若实时索引仍不工作，关掉应用窗口再打开一次。保存后请等随包服务检查完成，不要整页刷新（官方系统上刷新会重启适配进程）。</p>
     </form>
 

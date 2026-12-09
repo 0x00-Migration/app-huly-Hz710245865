@@ -1,8 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
-import { isPidAlive, type StackState } from './stack-lock.ts'
-import { pgDataDir, postgresBin, postgresLibEnv, PG_USER } from './postgres.ts'
+import { spawn } from 'node:child_process'
+import { type StackState } from './stack-lock.ts'
+import { isPidAlive, pidMatches, signalIfMatches } from './identity.ts'
+import { pgDataDir, pgSharedSocketDir, pgSocketDir, postgresBin, postgresLibEnv, PG_USER } from './postgres.ts'
+import { markIntentional } from './proc.ts'
+import { dataDir, vendorDir } from './paths.ts'
+import { localTcpPortForSocket, socketPathFor } from './unix-bridge.ts'
 
 export type PostmasterInfo = { pid: number; port: number }
 
@@ -21,13 +25,58 @@ export function readPostmasterPid(data = pgDataDir()): PostmasterInfo | null {
   }
 }
 
-function pgAccepting(port: number): boolean {
-  if (!port) return false
-  const r = spawnSync(postgresBin('pg_isready'), ['-h', '127.0.0.1', '-p', String(port), '-U', PG_USER], {
-    env: postgresLibEnv(),
-    encoding: 'utf8'
+/**
+ * A string that must appear in /proc/<pid>/cmdline of the bundled process
+ * `name`. Every kill of a recorded pid is gated on it (see identity.ts): a pid
+ * recorded in another window's PID namespace may name an unrelated process.
+ */
+export function serviceNeedle(name: string): string {
+  if (name === 'postgres') return pgDataDir()
+  if (name === 'minio') return join(dataDir(), 'minio')
+  if (name === 'hulykvs' || name === 'kvs') return join(vendorDir(), 'hulykvs')
+  if (name.startsWith('bridge-')) return socketPathFor(name.slice('bridge-'.length))
+  return join(vendorDir(), 'services', name, 'bundle.js')
+}
+
+type PgEndpoint = { label: string; host: string; port: number; reuse: () => Promise<number> }
+
+/**
+ * pg_isready exit status: 0 accepting, 1 rejecting (starting up / shutting
+ * down — still alive and still holding pgdata), 2 no response, 3 no attempt.
+ * Asynchronous: this runs while the adapter must keep its heartbeat and keep
+ * answering page requests.
+ */
+function pgStatus(host: string, port: number): Promise<number> {
+  if (!port || !host) return Promise.resolve(3)
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (code: number) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(code)
+    }
+    let proc: ReturnType<typeof spawn>
+    try {
+      proc = spawn(postgresBin('pg_isready'), ['-h', host, '-p', String(port), '-U', PG_USER, '-t', '2'], {
+        env: postgresLibEnv(),
+        stdio: 'ignore'
+      })
+    } catch {
+      resolve(3)
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      done(3)
+    }, 5_000)
+    proc.once('error', () => done(3))
+    proc.once('close', (code) => done(typeof code === 'number' ? code : 3))
   })
-  return r.status === 0
 }
 
 function sleep(ms: number): Promise<void> {
@@ -44,11 +93,57 @@ async function waitDead(pids: number[], timeoutMs: number): Promise<number[]> {
   return alive
 }
 
-function signal(pid: number, sig: NodeJS.Signals): void {
+/**
+ * Wait while PostgreSQL is "rejecting" (starting up or shutting down).
+ * Returns the settled status: 0 accepting, otherwise gone (2/3), or 1 if it
+ * never settled.
+ */
+async function pgSettle(ep: PgEndpoint, timeoutMs: number): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let st = await pgStatus(ep.host, ep.port)
+  while (st === 1 && Date.now() < deadline) {
+    await sleep(300)
+    st = await pgStatus(ep.host, ep.port)
+  }
+  return st
+}
+
+/** Directory with `.s.PGSQL.5432` → the shared bridge socket (legacy stacks). */
+function bridgeAsPgSocketDir(): string {
+  const bridge = socketPathFor('postgres')
+  if (!existsSync(bridge)) return ''
+  const dir = join(dataDir(), 'run', 'pgprobe')
   try {
-    process.kill(pid, sig)
+    mkdirSync(dir, { recursive: true })
+    const link = join(dir, '.s.PGSQL.5432')
+    rmSync(link, { force: true })
+    symlinkSync(bridge, link)
+    return dir
+  } catch {
+    return ''
+  }
+}
+
+function removeStalePgLocks(pm: PostmasterInfo): void {
+  const data = pgDataDir()
+  try {
+    renameSync(join(data, 'postmaster.pid'), join(data, `postmaster.pid.stale-${Date.now()}`))
   } catch {
     // ignore
+  }
+  const shared = pgSharedSocketDir()
+  if (shared && existsSync(shared)) {
+    for (const f of readdirSync(shared)) {
+      if (f.startsWith('.s.PGSQL.')) rmSync(join(shared, f), { force: true })
+    }
+  }
+  const sock = pgSocketDir()
+  for (const f of [`.s.PGSQL.${pm.port}`, `.s.PGSQL.${pm.port}.lock`]) {
+    try {
+      rmSync(join(sock, f), { force: true })
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -60,50 +155,104 @@ export type ReapResult = {
 
 /**
  * Before a new owner starts the bundled stack, clean up the previous owner's
- * leftovers. When an adapter crashed (no graceful resign), its services kept
- * running; a fresh initAndStartPostgres then hit `lock file "postmaster.pid"
- * already exists` and startStack failed with "PostgreSQL did not become ready".
+ * leftovers so a second postmaster never runs on the same pgdata.
  *
- * Stops stale service pids from the old stack state (PostgreSQL with SIGINT =
- * fast shutdown), then checks pgdata/postmaster.pid. If that postmaster is
- * still alive and accepting connections (e.g. not signalable from here), its
- * port is returned so the caller reuses it instead of starting a second one.
+ * Namespace-safe version:
+ *  - Recorded service pids are only signalled when /proc/<pid>/cmdline proves
+ *    they are the process we mean (pids from another window's PID namespace
+ *    are skipped instead of hitting an unrelated process).
+ *  - A PostgreSQL we cannot signal but can reach (shared socket dir
+ *    `pgsock/`, 127.0.0.1 in this netns, or the legacy bridge socket) is
+ *    REUSED, never shut down from here: its owner window may only be slow,
+ *    and stopping a database another window still uses would break it.
+ *  - If postmaster.pid exists but no PostgreSQL answers anywhere, the cluster
+ *    is dead (e.g. the app was fully closed and its whole sandbox killed). The
+ *    stale postmaster.pid is moved aside: in a fresh PID namespace the old pid
+ *    number often belongs to another process, and PostgreSQL would refuse to
+ *    start with "lock file postmaster.pid already exists".
  */
 export async function reapStaleStack(stale: StackState | null, log = console.log): Promise<ReapResult> {
   const stopped: string[] = []
-  const entries = Object.entries(stale?.servicePids ?? {}).filter(
-    ([, pid]) => pid !== process.pid && isPidAlive(pid)
-  )
-  for (const [name, pid] of entries) {
-    if (name === 'postgres') continue
-    log('[huly] stopping stale', name, 'pid', pid)
-    signal(pid, 'SIGTERM')
-    stopped.push(name)
+  const others = Object.entries(stale?.servicePids ?? {}).filter(([name]) => name !== 'postgres')
+  const signalled: number[] = []
+  for (const [name, pid] of others) {
+    markIntentional(pid)
+    if (signalIfMatches(pid, serviceNeedle(name), 'SIGTERM')) {
+      log('[huly] stopping stale', name, 'pid', pid)
+      signalled.push(pid)
+      stopped.push(name)
+    }
   }
-  let left = await waitDead(entries.filter(([n]) => n !== 'postgres').map(([, p]) => p), 8_000)
-  for (const pid of left) signal(pid, 'SIGKILL')
+  const left = await waitDead(signalled, 8_000)
+  for (const pid of left) {
+    const name = others.find(([, p]) => p === pid)?.[0] ?? ''
+    signalIfMatches(pid, serviceNeedle(name), 'SIGKILL')
+  }
 
   const pm = readPostmasterPid()
+  const pgNeedle = pgDataDir()
+  // 1) PostgreSQL visible (and provably ours) in this PID namespace: signal it.
   const pgPids = new Set<number>()
   const stalePg = stale?.servicePids?.postgres
-  if (stalePg && isPidAlive(stalePg)) pgPids.add(stalePg)
-  // Only signal the postmaster.pid owner when it really is our PostgreSQL
-  // (accepting on the recorded port), not an unrelated reused pid.
-  if (pm && pm.pid !== process.pid && isPidAlive(pm.pid) && pgAccepting(pm.port)) pgPids.add(pm.pid)
+  if (stalePg && pidMatches(stalePg, pgNeedle)) pgPids.add(stalePg)
+  if (pm && pm.pid !== process.pid && pidMatches(pm.pid, pgNeedle)) pgPids.add(pm.pid)
   for (const pid of pgPids) {
     log('[huly] stopping stale postgres pid', pid)
-    signal(pid, 'SIGINT')
+    markIntentional(pid)
+    signalIfMatches(pid, pgNeedle, 'SIGINT')
     stopped.push('postgres')
   }
-  left = await waitDead([...pgPids], 20_000)
-  if (left.length) {
-    for (const pid of left) signal(pid, 'SIGQUIT')
-    left = await waitDead(left, 5_000)
+  let pgLeft = await waitDead([...pgPids], 20_000)
+  if (pgLeft.length) {
+    for (const pid of pgLeft) signalIfMatches(pid, pgNeedle, 'SIGQUIT')
+    pgLeft = await waitDead(pgLeft, 5_000)
   }
+
   const after = readPostmasterPid()
-  if (after && isPidAlive(after.pid) && pgAccepting(after.port)) {
-    log('[huly] previous postgres still running on port', after.port, '; reusing it')
-    return { reusePostgresPort: after.port, stopped }
+  if (!after) return { reusePostgresPort: null, stopped }
+
+  // 2) Still a postmaster.pid: find out whether that cluster is alive anywhere.
+  const endpoints: PgEndpoint[] = []
+  const shared = pgSharedSocketDir()
+  if (shared) {
+    endpoints.push({
+      label: 'shared socket',
+      host: shared,
+      port: after.port,
+      reuse: () => localTcpPortForSocket(join(shared, `.s.PGSQL.${after.port}`))
+    })
+  }
+  endpoints.push({ label: '127.0.0.1', host: '127.0.0.1', port: after.port, reuse: async () => after.port })
+  const legacy = bridgeAsPgSocketDir()
+  if (legacy) {
+    endpoints.push({
+      label: 'bridge socket',
+      host: legacy,
+      port: 5432,
+      reuse: () => localTcpPortForSocket(socketPathFor('postgres'))
+    })
+  }
+
+  for (const ep of endpoints) {
+    const st = await pgSettle(ep, 30_000)
+    if (st === 1) {
+      throw new Error('a previous PostgreSQL on the data directory neither came up nor shut down within 30s; close every Huly window and open it again')
+    }
+    if (st !== 0) continue
+    try {
+      const port = await ep.reuse()
+      log('[huly] previous postgres still running (reached via', ep.label, '); reusing it on port', port)
+      return { reusePostgresPort: port, stopped }
+    } catch (err) {
+      log('[huly] could not reuse previous postgres via', ep.label, err instanceof Error ? err.message : err)
+      throw new Error('a previous PostgreSQL is still running on the data directory and cannot be reached from this window; close every Huly window and open it again')
+    }
+  }
+
+  const still = readPostmasterPid()
+  if (still) {
+    log('[huly] postmaster.pid', still.pid, 'port', still.port, 'is stale (no postgres answers); moving it aside')
+    removeStalePgLocks(still)
   }
   return { reusePostgresPort: null, stopped }
 }

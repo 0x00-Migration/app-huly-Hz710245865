@@ -28,7 +28,7 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
 
 // 1) "crashed owner": PostgreSQL left running on pgdata
 const port1 = await freePort()
-initAndStartPostgres(port1)
+await initAndStartPostgres(port1)
 await waitPostgres(30_000)
 const orphan = listChildren().find((c) => c.name === 'postgres')!.proc.pid!
 check('orphan postgres up', isPidAlive(orphan), orphan)
@@ -37,7 +37,7 @@ check('postmaster.pid read', pm?.pid === orphan && pm?.port === port1, pm)
 
 // 2) old behaviour: a second postmaster on the same pgdata never becomes ready
 const port2 = await freePort()
-initAndStartPostgres(port2)
+await initAndStartPostgres(port2)
 let oldErr = ''
 try { await waitPostgres(4_000) } catch (e) { oldErr = String(e) }
 check('without reaping: second postgres fails (bug reproduced)', oldErr.includes('did not become ready'), oldErr)
@@ -48,7 +48,7 @@ const reaped = await reapStaleStack(stale)
 check('orphan postgres stopped', !isPidAlive(orphan), reaped)
 const port3 = await freePort()
 if (reaped.reusePostgresPort) setPgPort(reaped.reusePostgresPort)
-else initAndStartPostgres(port3)
+else await initAndStartPostgres(port3)
 let newErr = ''
 try { await waitPostgres(20_000) } catch (e) { newErr = String(e) }
 check('after reaping: postgres ready', newErr === '', newErr)

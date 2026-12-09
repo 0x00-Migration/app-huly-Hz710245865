@@ -269,6 +269,17 @@
                     "type": "string"
                   },
                   "description": "files and directories, relative to the project, that acdev build copies into the backend at the same relative paths"
+                },
+                "localPorts": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 65535
+                  },
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "description": "TCP ports on the system's loopback (127.0.0.1, else [::1]) that acdes forwards into the backend's sandbox at the same port (acdev >= 1.2.3-ces.8). Not allowed: 3128, 3129, 5252, the backend's own port, 32768-60999"
                 }
               },
               "additionalProperties": false
@@ -594,6 +605,17 @@
                           "type": "string"
                         },
                         "description": "files and directories, relative to the project, that acdev build copies into the backend at the same relative paths"
+                      },
+                      "localPorts": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 1024,
+                          "maximum": 65535
+                        },
+                        "maxItems": 8,
+                        "uniqueItems": true,
+                        "description": "TCP ports on the system's loopback (127.0.0.1, else [::1]) that acdes forwards into the backend's sandbox at the same port (acdev >= 1.2.3-ces.8). Not allowed: 3128, 3129, 5252, the backend's own port, 32768-60999"
                       }
                     },
                     "additionalProperties": false

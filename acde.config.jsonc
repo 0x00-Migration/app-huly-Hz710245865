@@ -18,6 +18,12 @@
     "entry": "server.ts",
     "port": 3000,
     "lifetime": "app",
+    // Site-installed Redpanda (Kafka API) and Elasticsearch listen on the
+    // system's 127.0.0.1; the backend runs in its own network namespace.
+    // acdes forwards these sandbox ports to the system's same ports.
+    // Honoured by acdev >= 1.2.3-ces.8 and Dopame images >= CES 20261208-2;
+    // older versions ignore it (no error).
+    "localPorts": [9092, 9200],
     "files": ["vendor", "src/listen-localhost.cjs", "scripts/libpg-geteuid-shim.so", "scripts/tcp-unix-bridge.py"]
   }
 }

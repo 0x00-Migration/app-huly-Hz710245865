@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { dataDir, projectDir } from './paths.ts'
-import { unixProbe } from './ports.ts'
+import { probeMany } from './probe.ts'
 import { startProcess, stopOne } from './proc.ts'
 import type { MinioPorts } from './minio.ts'
 import type { ServicePorts } from './services.ts'
@@ -61,56 +61,61 @@ export function currentSocketMap(): StackSockets {
   return out
 }
 
-export function socketOpen(path: string | undefined, timeoutMs = 800): boolean {
-  if (!path) return false
-  const timeoutSec = Math.max(0.2, Math.min(5, timeoutMs / 1000))
-  try {
-    return unixProbe(path, timeoutSec).ok
-  } catch {
-    return false
-  }
-}
-
+/**
+ * Export every bundled listener as a shared AF_UNIX socket in the data dir.
+ *
+ * `force` (new owner after a claim): always start fresh bridges. Bridges left
+ * by a previous owner may still be alive in another window's sandbox and point
+ * at that sandbox's (dead or stale) ports; unlinking the path detaches them.
+ * Without `force`, a bridge is kept only if a connect through it is not closed
+ * at once (i.e. the service behind it answers).
+ */
 export async function ensureUnixBridges(
   ports: ServicePorts,
   postgres: number,
-  minio: MinioPorts
+  minio: MinioPorts,
+  opts: { force?: boolean } = {}
 ): Promise<StackSockets> {
   const script = bridgeScript()
   if (!existsSync(script)) {
     throw new Error(`missing unix bridge script ${script}`)
   }
   const sockets = currentSocketMap()
+  const names = BRIDGE_SERVICES.filter((name) => tcpPort(name, ports, postgres, minio) > 0)
+  const current = opts.force
+    ? names.map(() => ({ ok: false, error: 'forced' }))
+    : await probeMany(names.map((name) => ({ kind: 'unix', path: sockets[name], eof: true }) as const))
   const missing: string[] = []
-  for (const name of BRIDGE_SERVICES) {
-    const path = sockets[name]
-    const port = tcpPort(name, ports, postgres, minio)
-    if (!port) continue
-    if (socketOpen(path, 400)) {
-      console.log('[huly] unix bridge already up', name, path)
-      continue
-    }
-    let ok = false
-    for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
-      try {
-        rmSync(path, { force: true })
-      } catch {
-        // ignore
+  await Promise.all(
+    names.map(async (name, i) => {
+      const path = sockets[name]
+      const port = tcpPort(name, ports, postgres, minio)
+      if (current[i].ok) {
+        console.log('[huly] unix bridge already up', name, path)
+        return
       }
-      stopOne(childName(name))
-      startProcess(childName(name), 'python3', [script, 'unix', path, '127.0.0.1', String(port)], {
-        logName: childName(name)
-      })
-      const deadline = Date.now() + 5_000
-      ok = socketOpen(path, 200)
-      while (!ok && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 50))
-        ok = socketOpen(path, 200)
+      let ok = false
+      for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
+        try {
+          rmSync(path, { force: true })
+        } catch {
+          // ignore
+        }
+        stopOne(childName(name))
+        startProcess(childName(name), 'python3', [script, 'unix', path, '127.0.0.1', String(port)], {
+          logName: childName(name),
+          supervise: true
+        })
+        const deadline = Date.now() + 5_000
+        while (!ok && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100))
+          ok = (await probeMany([{ kind: 'unix', path }], 0.5))[0].ok
+        }
       }
-    }
-    if (!ok) missing.push(`${name} (${path} -> 127.0.0.1:${port})`)
-    else console.log('[huly] unix bridge listening', name, path)
-  }
+      if (!ok) missing.push(`${name} (${path} -> 127.0.0.1:${port})`)
+      else console.log('[huly] unix bridge listening', name, path)
+    })
+  )
   if (missing.length) {
     throw new Error(`unix bridges failed to listen: ${missing.join(', ')}`)
   }

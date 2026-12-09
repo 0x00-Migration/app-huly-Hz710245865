@@ -24,12 +24,12 @@
 - 由这个后端作为子进程拉起随包的 PostgreSQL、MinIO、hulykvs，以及同一个应用里的 account、transactor、collaborator、workspace、front、stats、rekoni，并在 Elasticsearch 和 Redpanda 都连得上时再拉起 fulltext。
 - 把官方部署里的 CockroachDB 换成随包 PostgreSQL。Huly 从 `v0.7.342` 起把 PostgreSQL 当作一等目标；按上游 `dev/docker-compose.pg.yaml`，在 PostgreSQL 上要关闭 `COMMUNICATION_API_ENABLED`。
 - 数据（Postgres 数据目录、MinIO 对象、密钥和配置、服务日志）都写在应用数据目录（`ACDE_APP_DATA`），不写安装目录。
-- PostgreSQL 只使用 `ACDE_APP_SOCKETS` 下的 AF_UNIX 套接字，不听 TCP。MinIO、hulykvs 和各 Node 服务只支持 TCP，因此绑在 `127.0.0.1` 上，端口在启动时取空闲的。Node 服务通过 `src/listen-localhost.cjs` 预加载把 `listen()` 限制在本地环回。
+- PostgreSQL 监听 `127.0.0.1:<空闲端口>`（Huly 服务用 TCP 连接），同时在 `ACDE_APP_SOCKETS` 和数据目录的 `pgsock/` 下开 AF_UNIX 套接字；`pgsock/` 让其他窗口的沙箱也能判断这个数据库是否还在运行。MinIO、hulykvs 和各 Node 服务只支持 TCP，因此绑在 `127.0.0.1` 上，端口在启动时取空闲的。Node 服务通过 `src/listen-localhost.cjs` 预加载把 `listen()` 限制在本地环回。
 - Redpanda 和 Elasticsearch 不打包。地址写在数据目录的 `config.json` 里，默认 `127.0.0.1:9092` 和 `http://127.0.0.1:9200`。连不上时应用不会崩溃，而是打开设置页，说明要先装好、启动哪个服务；保存地址后会重新检查，并在条件满足时再启动 fulltext。
 - 登录页壁纸 `img.back-image` 是 `position:fixed`。在 Dopame 上它会盖住登录/注册表单并挡住点击。适配层在 front 的 HTML 里注入一小段 CSS，把壁纸放在表单后面，并关掉壁纸的 pointer-events。
 - 随包的 Huly 服务使用与 `v0.7.426` 相同的官方 Linux 镜像中的 `bundle.js`（以及 front 的 `dist/`、transactor/fulltext 的 `model.json`、workspace 的 init 模板和必要的 native 模块），由 `scripts/prepare-vendor.sh` 取出。这样不必在本机完整构建 Rush 单仓，同时版本与 `upstream/` 对齐。
 
-应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`、`capabilities.open: ["huly"]` 和 `backend.lifetime: "app"`（acdev 主机会话里各窗口共用一个后端进程；页面重载不会再拉起一套 PostgreSQL）。适配层还会在数据目录里登记已有栈：若已有后端在跑，后来的适配进程只附着、不再 init 另一份 `pgdata`。页面右下角「New window」会调用 `open('huly', null, { newWindow: true })`（不带 `newWindow` 只会聚焦已有窗口）。单应用 `acdev dev` 时宿主只有一个系统窗口；要并排两个应用窗，用临时桌面会话：`acdev dev --desktop /tmp/dopame-desktop`（`acdev dev --desktop dopame` 会失败，因为 ACDE_PATH 里没有名为 dopame 的桌面包）。
+应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`、`capabilities.open: ["huly"]` 和 `backend.lifetime: "app"`。注意：`lifetime: "app"` 只在 acdev 主机会话里让各窗口共用一个后端；在 Dopame OS（acdes）上**每个窗口有自己的后端进程，并且各在自己的网络命名空间和 PID 命名空间里**。因此适配层在数据目录里登记共享栈（`stack-state.json`）：第一个窗口拉起整套随包服务，后来的窗口经数据目录里的 AF_UNIX 套接字（`stack-sockets/`）附着，不再 init 另一份 `pgdata`。各窗口靠心跳时间戳判断彼此是否还在，不靠 pid（pid 在不同窗口里没有可比性）；只有命令行能对上的进程才会被结束。拉起服务的窗口关掉后，剩下的窗口会接管，必要时在 30 秒左右内重新拉起随包服务，页面会自动重连。页面右下角「New window」会调用 `open('huly', null, { newWindow: true })`（不带 `newWindow` 只会聚焦已有窗口）。单应用 `acdev dev` 时宿主只有一个系统窗口；要并排两个应用窗，用临时桌面会话：`acdev dev --desktop /tmp/dopame-desktop`（`acdev dev --desktop dopame` 会失败，因为 ACDE_PATH 里没有名为 dopame 的桌面包）。
 
 Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Done / Canceled）。这是对上游 `shouldShowAll` 默认关闭的适配：见 `patches/0001-kanban-show-empty-groups-default.patch` 与 `scripts/patch-vendor-model.py`。
 
@@ -52,6 +52,13 @@ Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Do
 | Elasticsearch | 官方自托管使用 `7.14.2`（须为 7.11 及以后的 7.x）。单节点即可。建议安装 `ingest-attachment` 插件，以便附件可检索。默认 `http://127.0.0.1:9200`。 | HTTP（`FULLTEXT_DB_URL`） |
 
 连不上时：首次打开会看到设置页；若选择先进入应用，页面顶部会有条提示，指出缺的是 Redpanda 还是 Elasticsearch。全文搜索在两者都就绪并且 fulltext 服务起来之前不可用。另外，创建工作区时的初始化脚本也会连 Redpanda，没有队列的话工作区可能只完成一部分初始化（本机 API 验证里就遇到了这种情况）。
+
+**应用怎么连到它们**：Dopame OS 上应用后端运行在独立的网络命名空间里，看不到系统的 `127.0.0.1`。因此 `acde.config.jsonc` 的 `backend.localPorts` 声明了 `[9092, 9200]`：平台在沙箱里监听 `127.0.0.1:9092` 和 `127.0.0.1:9200`，把连接转到系统的同一端口（系统上 IPv4 没有监听时转到 `[::1]`）。应用代码照常连 `127.0.0.1`。这需要：
+
+- 运行环境的 Dopame OS 支持 `localPorts`（主办方说明：CES 镜像 `20261208-2` 起支持，更早的镜像会忽略它，应用会显示“未连接”）；
+- 打包用的 `acdev` 保留这个字段（主办方说明：`1.2.3-ces.8` 起保留，更早的版本构建时会丢掉它，不报错）。
+
+平台只转发声明过的端口，并且只转到系统的回环地址。所以在 Dopame OS 上，Redpanda 必须在系统的 `127.0.0.1:9092`、Elasticsearch 必须在 `127.0.0.1:9200`；要换端口，得同时改 `localPorts` 并重新打包。
 
 本机联调可以把 Redpanda 和 Elasticsearch 作为外部进程启动，不要把它们放进 `vendor/` 或 `backend.files`。
 
@@ -93,23 +100,35 @@ Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Do
 
 本机实际跑过的结果记在 `notes/core-features.md`。还没验过的条目会如实写，不会标成已通过。
 
+## 已知问题
+
+- **现场安装的服务要在系统的回环地址上**：Redpanda `127.0.0.1:9092`，Elasticsearch `127.0.0.1:9200`（见上文 `localPorts`）。设置页用 Kafka 协议（ApiVersions）检查 Redpanda、用 `/_cluster/health` 检查 Elasticsearch，只是端口能连上不算“已连接”。
+- **任务数上限**：Dopame 限制每个应用最多 256 个任务（进程加线程）。Huly 随包服务较多，适配层已把每个 Node 服务的 V8 和 libuv 线程、MinIO（Go）、hulykvs（tokio）的工作线程限制为 2 个。平台说明在 CES `20261208-2` 镜像上，应用的任务数接近上限时，`localPorts` 转发可能中断，表现为 Redpanda 或 Elasticsearch 突然变成“未连接”，新版 acdes 已修复。当前用量可在 `/__huly/api/status` 的 `tasks` 字段查看；接近上限时后端日志会有 `task budget high`。
+- **Redpanda 晚于 Huly 启动**：transactor 和 workspace 只在启动时建 Kafka 客户端。适配层每 10 秒检查一次，Redpanda 能用后会自动重启这两个服务（约 10–30 秒）。在这之前建工作区可能失败，稍后重试即可。如果这两个服务是由另一个窗口的沙箱拉起的、本窗口无法重启，设置页的 Redpanda 一栏会提示“请关闭所有 Huly 窗口后重新打开”。
+- **全文搜索的范围**：议题标题、描述能搜到。协同文档正文、聊天消息是否进入全文索引取决于上游 Huly 的索引配置，验收时这两类文字没有在 Elasticsearch 里查到；核心功能清单只要求搜议题。
+- **关掉拉起服务的那个窗口**：Dopame 会结束该窗口的整个沙箱，随包服务也随之退出。其余窗口约 30 秒内发现并重新拉起随包服务，期间页面会短暂断开再自动重连，数据不受影响。
+- **首次启动较慢**：transactor、collaborator 的服务包较大，慢机器上首次启动可能要 1–3 分钟，期间显示“随包服务尚未就绪”。
+- 随包服务崩溃后由适配层按退避间隔（1 秒到 60 秒）自动重启。
+- 设置页里输入的地址会先校验格式，格式不对时不会保存。
+
 ## 新功能
 
 没有给 Huly 加产品功能。多出来的只是 Dopame 适配：设置页、外部服务健康检查、以及把多个进程收进同一个应用。
 
 ## 总管
 
-本迁移由参赛选手在本机完成，推送前会先在选手自己的环境里做核心功能验收。开发过程中使用了 Grok Bot（AI 编程助手）阅读赛事规则、上游架构和 Dopame 后端约定，并编写适配层、随包脚本和说明。
+没有声明给总管直接调用的功能（`actions`），本版本不申请“总管能调用”加分。
 
 ## 用了哪些 AI 工具
 
 - Grok Bot（编写和修改本仓库中的适配层、脚本、配置与 README）
+- Claude（代码审查，以及多窗口共享栈、崩溃恢复、外部服务检查相关的修复）
 
 ## 仓库结构
 
 ```
 upstream/          原项目，git 仓库，固定在 v0.7.426
-patches/           对原项目的补丁（目前为空，见其中 README）
+patches/           对原项目的补丁（看板空列默认显示，见其中 README）
 src/               适配层
 server.ts          薄 JS 后端入口
 acde.config.jsonc  应用配置
@@ -119,7 +138,7 @@ LICENSE            上游 EPL-2.0
 
 ## 开发说明
 
-全局 `acdev` 使用已安装的 1.2.3，不要擅自升级。不要占用 18000、18081（其他项目在用）。不要 `git push`，除非选手明确要求把已测过的结果推上去。
+按主办方要求，构建统一用 `acdev` 1.2.3 稳定版。`backend.localPorts` 只有 `1.2.3-ces.8` 起的版本才会保留进安装包；CI 构建后会报告这个字段是否还在（不在时给出警告，不让构建失败）。不要占用 18000、18081（其他项目在用）。不要 `git push`，除非选手明确要求把已测过的结果推上去。
 
 独立跑后端（不经过 acdev runtime）可以用：
 
