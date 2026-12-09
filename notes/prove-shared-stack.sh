@@ -8,6 +8,26 @@ LOG2=/tmp/huly-proof-member.log
 PORT1=19101
 PORT2=19102
 ROOT=/workspace/huly-dopame-migration
+# `bun` on PATH can be an sh wrapper that does not exec: $! would be the
+# wrapper and `kill $PID` would leave the real adapter running. Use the binary.
+BUN_BIN=$(bun -e 'console.log(process.execPath)' 2>/dev/null || command -v bun)
+# Everything this proof started (adapters and the services they spawn, which
+# run in their own process groups) carries ACDE_APP_DATA=$PROOF.
+proof_pids() {
+  for p in /proc/[0-9]*; do
+    { tr '\0' '\n' <"$p/environ"; } 2>/dev/null | grep -qx "ACDE_APP_DATA=$PROOF" && echo "${p#/proc/}"
+  done
+}
+cleanup() {
+  local sig pids
+  for sig in TERM KILL; do
+    pids=$(proof_pids)
+    [ -n "$pids" ] || return 0
+    kill -"$sig" $pids 2>/dev/null
+    sleep 2
+  done
+}
+trap cleanup EXIT
 
 rm -rf "$PROOF"
 mkdir -p "$PROOF"
@@ -38,7 +58,7 @@ pg_pids() {
 
 echo "== start owner on :$PORT1 =="
 cd "$ROOT"
-ACDE_APP_DATA="$PROOF" PORT="$PORT1" bun server.ts >"$LOG1" 2>&1 &
+ACDE_APP_DATA="$PROOF" PORT="$PORT1" "$BUN_BIN" server.ts >"$LOG1" 2>&1 &
 PID1=$!
 echo "owner bun pid $PID1"
 if ! wait_log "$LOG1" "adapter listening on port $PORT1" 90; then
@@ -73,7 +93,7 @@ if [ "$C1" -lt 1 ]; then
 fi
 
 echo "== start second adapter on :$PORT2 (should attach, not start postgres) =="
-ACDE_APP_DATA="$PROOF" PORT="$PORT2" bun server.ts >"$LOG2" 2>&1 &
+ACDE_APP_DATA="$PROOF" PORT="$PORT2" "$BUN_BIN" server.ts >"$LOG2" 2>&1 &
 PID2=$!
 echo "member bun pid $PID2"
 if ! wait_log "$LOG2" "attaching to existing stack" 90; then

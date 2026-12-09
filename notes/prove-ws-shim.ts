@@ -8,7 +8,7 @@
 import { initPaths } from '../src/paths.ts'
 import { attachWsProxy, wsHandlers } from '../src/proxy.ts'
 import { join } from 'node:path'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
 initPaths(join(import.meta.dir, '..'))
@@ -75,6 +75,16 @@ check('missing socket: adapter survives (no throw)', r2 !== 'timeout', r2)
 await roundTrip('after-bad')
 
 upstream.stop(true); adapter.stop(true); adapter2.stop(true)
+// The python shims are spawned detached and outlive this process; stop the
+// ones that serve sockets in our temp dir.
+for (const e of readdirSync('/proc')) {
+  if (!/^\d+$/.test(e) || Number(e) === process.pid) continue
+  let cmd = ''
+  try { cmd = readFileSync(`/proc/${e}/cmdline`, 'utf8') } catch { continue }
+  if (cmd.includes('tcp-unix-bridge.py') && cmd.includes(dir)) {
+    try { process.kill(Number(e), 'SIGTERM') } catch { /* gone */ }
+  }
+}
 rmSync(dir, { recursive: true, force: true })
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1) }
 console.log('PROVE_WS_SHIM_OK')

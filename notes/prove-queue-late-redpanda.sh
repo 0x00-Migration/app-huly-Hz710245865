@@ -12,7 +12,15 @@ mkdir -p "$D"
 cat > "$D/config.json" <<J
 {"redpanda":"127.0.0.1:$KPORT","elasticsearch":"http://127.0.0.1:19299","minioUser":"huly","secret":"q4secret0123456789","minioPassword":"q4minio0123456789"}
 J
-cleanup() { kill -- -$SRV 2>/dev/null; sleep 3; pkill -INT -f "$D/pgdata" 2>/dev/null; pkill -f "$D" 2>/dev/null; kill $RPPID 2>/dev/null; pkill -f "$RPD" 2>/dev/null; }
+# Bundled services are spawned detached (own process groups) and their
+# cmdlines do not contain $D, so the group kill and pkill -f miss them; they
+# all inherit ACDE_APP_DATA=$D.
+run_pids() { for p in /proc/[0-9]*; do { tr '\0' '\n' <"$p/environ"; } 2>/dev/null | grep -qx "ACDE_APP_DATA=$D" && echo "${p#/proc/}"; done; }
+cleanup() {
+  kill -- -$SRV 2>/dev/null; sleep 3; pkill -INT -f "$D/pgdata" 2>/dev/null; pkill -f "$D" 2>/dev/null; kill $RPPID 2>/dev/null; pkill -f "$RPD" 2>/dev/null
+  local sig pids
+  for sig in TERM KILL; do pids=$(run_pids); [ -n "$pids" ] || break; kill -$sig $pids 2>/dev/null; sleep 2; done
+}
 trap cleanup EXIT
 ACDE_APP_DATA=$D PORT=$PORT setsid bash "$ROOT/scripts/run-standalone.sh" > "$D/server.out" 2>&1 & SRV=$!
 for i in $(seq 1 240); do grep -q '"status": "ready"' "$D/stack-state.json" 2>/dev/null && break; sleep 1; done
