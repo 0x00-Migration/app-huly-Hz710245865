@@ -356,6 +356,19 @@ async function ensureQueueServicesCurrent(): Promise<void> {
 // -------------------------------------------------------------- fulltext ---
 
 let fulltextStarting: Promise<void> | null = null
+
+/**
+ * Is a fulltext for this stack still running? Checked by process (/proc
+ * cmdline, same PID namespace; no spawn) before the TCP probe: on CES an
+ * adapter reloaded in the same sandbox saw one failed python probe (the app
+ * was close to its 256-task limit) and started a second fulltext next to the
+ * running one (2026-12-09 23:37).
+ */
+async function fulltextAlive(): Promise<boolean> {
+  if (childRunning('fulltext') || restartPending('fulltext')) return true
+  if (findPids(serviceNeedle('fulltext')).length > 0) return true
+  return serviceListening('fulltext')
+}
 let fulltextRetryAt = 0
 
 /**
@@ -388,8 +401,8 @@ async function maybeStartFulltext(): Promise<void> {
       console.log('[huly] external addresses changed; fulltext stopped, starting it again')
       runtime.fulltextStarted = false
       fulltextRetryAt = 0
-    } else if (!childRunning('fulltext') && !restartPending('fulltext') && !(await serviceListening('fulltext'))) {
-      // Started by an earlier owner and gone since (or never reachable here).
+    } else if (!(await fulltextAlive())) {
+      // Started by an earlier owner and gone since.
       runtime.fulltextStarted = false
     }
   }

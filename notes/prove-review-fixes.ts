@@ -393,6 +393,19 @@ if (process.platform === 'linux') {
     check('adapter in the stack namespace hosts the stack', app.hostsStack())
     // vendor/ is absent here, so the start attempt itself fails - that it is attempted is the point
     check('adapter in the stack namespace does start fulltext', await tryStart(), attempts)
+
+    // A fulltext from an earlier adapter of this sandbox is running, but the
+    // TCP probe fails (CES 23:37: task limit): must not start a second one.
+    const { serviceNeedle } = await import('../src/stale-stack.ts')
+    const { spawn } = await import('node:child_process')
+    const fake = spawn('python3', ['-c', 'import time; time.sleep(30)', serviceNeedle('fulltext')], { stdio: 'ignore' })
+    await new Promise((r) => setTimeout(r, 300))
+    app.runtime.ports = { ...app.runtime.ports, fulltext: 1 }
+    app.runtime.fulltextStarted = true
+    app.runtime.fulltextWith = { redpanda: app.runtime.cfg.redpanda, elasticsearch: app.runtime.cfg.elasticsearch }
+    const started = await tryStart()
+    check('running fulltext found by process; no duplicate when the probe fails', !started && app.runtime.fulltextStarted, attempts)
+    fake.kill()
   } else {
     console.log('skip same-namespace fulltext start check (no /proc on', process.platform + ')')
   }
