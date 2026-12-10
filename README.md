@@ -5,7 +5,7 @@
 ## 原项目
 
 - 地址：https://github.com/hcengineering/platform
-- 版本：`v0.7.426`（提交 `ccefccd8d0361d3c8612d508071b777aa833826d`，与官方 [huly-selfhost](https://github.com/hcengineering/huly-selfhost) 当前生产标签一致）
+- 版本：`v0.7.426`（提交 `ccefccd8d0361d3c8612d508071b777aa833826d`，上游固定发布版本；官方 [huly-selfhost](https://github.com/hcengineering/huly-selfhost) 的配置示例也使用这一版本）
 - 许可证：Eclipse Public License 2.0（见 [LICENSE](./LICENSE)）
 
 随包还带有：
@@ -29,7 +29,7 @@
 - 登录页壁纸 `img.back-image` 是 `position:fixed`。在 Dopame 上它会盖住登录/注册表单并挡住点击。适配层在 front 的 HTML 里注入一小段 CSS，把壁纸放在表单后面，并关掉壁纸的 pointer-events。
 - 随包的 Huly 服务使用与 `v0.7.426` 相同的官方 Linux 镜像中的 `bundle.js`（以及 front 的 `dist/`、transactor/fulltext 的 `model.json`、workspace 的 init 模板和必要的 native 模块），由 `scripts/prepare-vendor.sh` 取出。这样不必在本机完整构建 Rush 单仓，同时版本与 `upstream/` 对齐。
 
-应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`、`capabilities.open: ["huly"]` 和 `backend.lifetime: "app"`。注意：`lifetime: "app"` 只在 acdev 主机会话里让各窗口共用一个后端；在 Dopame OS（acdes）上**每个窗口有自己的后端进程，并且各在自己的网络命名空间和 PID 命名空间里**。因此适配层在数据目录里登记共享栈（`stack-state.json`）：第一个窗口拉起整套随包服务，后来的窗口经数据目录里的 AF_UNIX 套接字（`stack-sockets/`）附着，不再 init 另一份 `pgdata`。各窗口靠心跳时间戳判断彼此是否还在，不靠 pid（pid 在不同窗口里没有可比性）；只有命令行能对上的进程才会被结束。拉起服务的窗口关掉后，剩下的窗口会接管，必要时在 30 秒左右内重新拉起随包服务，页面会自动重连。页面右下角「New window」会调用 `open('huly', null, { newWindow: true })`（不带 `newWindow` 只会聚焦已有窗口）。单应用 `acdev dev` 时宿主只有一个系统窗口；要并排两个应用窗，用临时桌面会话：`acdev dev --desktop /tmp/dopame-desktop`（`acdev dev --desktop dopame` 会失败，因为 ACDE_PATH 里没有名为 dopame 的桌面包）。
+应用窗口没有地址栏，所以设置页和状态接口做在应用内部：`/__huly/setup`、`/__huly/api/status`。配置了 `"multiple": true`、`capabilities.open: ["huly"]` 和 `backend.lifetime: "app"`。注意：`lifetime: "app"` 只在 acdev 主机会话里让各窗口共用一个后端；在 Dopame OS（acdes）上**每个窗口有自己的后端进程，并且各在自己的网络命名空间和 PID 命名空间里**。因此适配层在数据目录里登记共享栈（`stack-state.json`）：第一个窗口拉起整套随包服务，后来的窗口经数据目录里的 AF_UNIX 套接字（`stack-sockets/`）附着，不再 init 另一份 `pgdata`。各窗口靠心跳时间戳判断彼此是否还在，不靠 pid（pid 在不同窗口里没有可比性）；只有命令行能对上的进程才会被结束。共享栈还记录服务所在的网络命名空间：只有这个命名空间里的窗口才会启动或重启 fulltext、transactor、workspace（它们要经 `127.0.0.1` 访问 account、stats 等服务）；其他窗口即使接管了 owner，也不会在自己的沙箱里再起一份。拉起服务的窗口关掉后，剩下的窗口会接管，并在自己的沙箱里重新拉起随包服务，页面会自动重连（CES 实测约 30–45 秒；恢复前原页面仍可见，已保存的数据保留）。页面右下角「New window」会调用 `open('huly', null, { newWindow: true })`（不带 `newWindow` 只会聚焦已有窗口）。单应用 `acdev dev` 时宿主只有一个系统窗口；要并排两个应用窗，用临时桌面会话：`acdev dev --desktop /tmp/dopame-desktop`（`acdev dev --desktop dopame` 会失败，因为 ACDE_PATH 里没有名为 dopame 的桌面包）。
 
 Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Done / Canceled）。这是对上游 `shouldShowAll` 默认关闭的适配：见 `patches/0001-kanban-show-empty-groups-default.patch` 与 `scripts/patch-vendor-model.py`。
 
@@ -56,7 +56,7 @@ Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Do
 **应用怎么连到它们**：Dopame OS 上应用后端运行在独立的网络命名空间里，看不到系统的 `127.0.0.1`。因此 `acde.config.jsonc` 的 `backend.localPorts` 声明了 `[9092, 9200]`：平台在沙箱里监听 `127.0.0.1:9092` 和 `127.0.0.1:9200`，把连接转到系统的同一端口（系统上 IPv4 没有监听时转到 `[::1]`）。应用代码照常连 `127.0.0.1`。这需要：
 
 - 运行环境的 Dopame OS 支持 `localPorts`（主办方说明：CES 镜像 `20261208-2` 起支持，更早的镜像会忽略它，应用会显示“未连接”）；
-- 打包用的 `acdev` 保留这个字段（主办方说明：`1.2.3-ces.8` 起保留，更早的版本构建时会丢掉它，不报错）。
+- 打包用的 `acdev` 保留这个字段（主办方说明：`1.2.3-ces.8` 起保留，更早的版本构建时会丢掉它，不报错）。仓库的常规 CI 按主办方要求用 1.2.3 稳定版构建，会提示 `localPorts` 被丢掉；在 CES 镜像上自测用的包由 `1.2.3-ces.10`/`ces.11` 构建，保留 `[9092, 9200]`。验收由主办方用 CES 版 acdev 从源码重新打包。
 
 平台只转发声明过的端口，并且只转到系统的回环地址。所以在 Dopame OS 上，Redpanda 必须在系统的 `127.0.0.1:9092`、Elasticsearch 必须在 `127.0.0.1:9200`；要换端口，得同时改 `localPorts` 并重新打包。
 
@@ -98,17 +98,18 @@ Board（看板）默认会显示空状态列（Backlog / Todo / In Progress / Do
 5. **全文搜索找到议题**  
    给议题起一个不易撞车的标题或描述，等索引完成后（需要 Redpanda 和 Elasticsearch），用全局搜索找到它。
 
-本机实际跑过的结果记在 `notes/core-features.md`。还没验过的条目会如实写，不会标成已通过。
+`notes/core-features.md` 记的是早期在开发机（acdev 主机会话）上的结果；之后五条核心功能又在 CES 镜像 `dopameos-20261208-2` 上按验收条件（Redpanda、Elasticsearch 在系统 `127.0.0.1`，经 `localPorts` 访问）重新跑过，包括单窗口、双窗口、owner 窗口失联后接管、关掉拉起服务的窗口后重建这几种情况下新建议题都能被全局搜索找到。还没验过的条目会如实写，不会标成已通过。
 
 ## 已知问题
 
 - **现场安装的服务要在系统的回环地址上**：Redpanda `127.0.0.1:9092`，Elasticsearch `127.0.0.1:9200`（见上文 `localPorts`）。设置页用 Kafka 协议（ApiVersions）检查 Redpanda、用 `/_cluster/health` 检查 Elasticsearch，只是端口能连上不算“已连接”。
-- **任务数上限**：Dopame 限制每个应用最多 256 个任务（进程加线程）。Huly 随包服务较多，适配层已把每个 Node 服务的 V8 和 libuv 线程、MinIO（Go）、hulykvs（tokio）的工作线程限制为 2 个。平台说明在 CES `20261208-2` 镜像上，应用的任务数接近上限时，`localPorts` 转发可能中断，表现为 Redpanda 或 Elasticsearch 突然变成“未连接”，新版 acdes 已修复。当前用量可在 `/__huly/api/status` 的 `tasks` 字段查看；接近上限时后端日志会有 `task budget high`。
-- **Redpanda 晚于 Huly 启动**：transactor 和 workspace 只在启动时建 Kafka 客户端。适配层每 10 秒检查一次，Redpanda 能用后会自动重启这两个服务（约 10–30 秒）。在这之前建工作区可能失败，稍后重试即可。如果这两个服务是由另一个窗口的沙箱拉起的、本窗口无法重启，设置页的 Redpanda 一栏会提示“请关闭所有 Huly 窗口后重新打开”。
-- **全文搜索的范围**：议题标题、描述能搜到。协同文档正文、聊天消息是否进入全文索引取决于上游 Huly 的索引配置，验收时这两类文字没有在 Elasticsearch 里查到；核心功能清单只要求搜议题。
-- **关掉拉起服务的那个窗口**：Dopame 会结束该窗口的整个沙箱，随包服务也随之退出。其余窗口约 30 秒内发现并重新拉起随包服务，期间页面会短暂断开再自动重连，数据不受影响。
-- **首次启动较慢**：transactor、collaborator 的服务包较大，慢机器上首次启动可能要 1–3 分钟，期间显示“随包服务尚未就绪”。
-- 随包服务崩溃后由适配层按退避间隔（1 秒到 60 秒）自动重启。
+- **任务数上限**：Dopame 限制每个应用最多 256 个任务（进程加线程）。Huly 随包服务较多，适配层已把每个 Node 服务的 V8 和 libuv 线程、MinIO（Go）、hulykvs（tokio）的工作线程限制为 2 个。平台说明在 CES `20261208-2` 镜像上，应用的任务数接近上限时，`localPorts` 转发可能中断，表现为 Redpanda 或 Elasticsearch 突然变成“未连接”，新版 acdes 已修复。`/__huly/api/status` 的 `tasks` 字段读本沙箱 cgroup 的 `pids.current`/`pids.max`；在 CES `20261208-2` 镜像上它返回 `null`（读不到），可在系统里看应用 scope 的 cgroup。实测双窗口时单个沙箱峰值约 229–248/256。测试中也遇到过 Redpanda、Elasticsearch 短暂变成“未连接”后自行恢复，在沙箱外同样能复现，不确定是否与此有关。
+- **Redpanda 晚于 Huly 启动**：transactor 和 workspace 只在启动时建 Kafka 客户端。适配层每 10 秒检查一次，Redpanda 能用后会自动重启这两个服务（约 10–30 秒）。在这之前建工作区可能失败，稍后重试即可。如果接管 owner 的窗口不是拉起这两个服务的窗口，而 Redpanda 又在接管之后才连通，接管窗口无法重启它们，设置页的 Redpanda 一栏会提示“请关闭所有 Huly 窗口后重新打开”，照做即可。
+- **全文搜索的范围**：议题能按标题搜到（CES 实测）。描述单独搜索、协同文档正文、聊天消息本轮没有单独验证；早期测试中文档正文和聊天文字没有在 Elasticsearch 里查到。核心功能清单只要求搜议题。
+- **早期版本丢失的索引**：之前的版本在多窗口接管时可能在另一个窗口的沙箱里多起一个 fulltext，它连不上 account，会把新议题的索引事件确认后丢掉。现已修复；升级后第一次启动 fulltext 时，适配层会经 fulltext 自己的接口对每个工作区请求一次完整重建索引（数据目录里留下 `fulltext-reindex-v1.done`），把以前丢的议题找回来。重建期间搜索结果可能短暂不全。
+- **关掉拉起服务的那个窗口**：Dopame 会结束该窗口的整个沙箱，随包服务（含共享的 PostgreSQL）也随之退出。其余窗口会在自己的沙箱里重新拉起随包服务，CES 实测约 30–45 秒后页面自动重连；恢复前原页面仍可见，恢复后可以继续操作，已保存的数据保留。
+- **首次启动较慢**：transactor、collaborator 的服务包较大，慢机器上首次启动可能要 1–3 分钟，期间显示“随包服务尚未就绪”。完全退出再打开时，CES 实测分别约 6 秒和 63 秒就绪（慢的那次在等上一个 owner 的心跳过期）。
+- 随包服务崩溃后由适配层按退避间隔（1 秒到 60 秒）自动重启。CES 实测 transactor 被强制结束后约 1 秒重启、约 2 秒页面重连，期间页面可能短暂空白，系统可能弹出“没有响应”提示，随后自行恢复。
 - 设置页里输入的地址会先校验格式，格式不对时不会保存。
 
 ## 新功能
